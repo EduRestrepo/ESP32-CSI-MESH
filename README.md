@@ -3,13 +3,13 @@
 A multi-node **Wi-Fi Channel State Information (CSI)** + **Bluetooth Low Energy (BLE)** sensing platform built for a 3-node ESP32 mesh (2× **ESP32-S3 DevKitC** + 1× **ESP32-C3 Mini**) paired with a real-time **Dockerized RF Tomography & Signal Processing Server**.
 
 It transforms three inexpensive ESP32 boards into a device-free indoor radar capable of:
-- **Full 9-Link / 6-Edge Quadrilateral 2D Radio Tomographic Imaging (RTI)** with SNR-weighted edge fusion, coverage-normalized tomography + 2D Non-Maximum Suppression (NMS), unified human presence fields, and a **2D Constant-Velocity Kalman Filter** with birth hysteresis
-- **Spectral FFT + Trainable Machine Learning (`RandomForest`) Classifier**: record 15-second labeled scenes right from the dashboard (`Empty`, `Sitting / Breathing`, `Walking`, `Multiple People`, `Pet (Cat/Dog)`, `Microwave`) to train a model tailored to your home's exact RF walls and occupants
-- **Seated-Aware Presence, Bidirectional Pet Detection & Inanimate Object Filter**: separates calm seated people (with breathing rate in RPM) from walking motion, detects low-mass bidirectional pet crossings, and gradually absorbs non-breathing static objects (such as moved chairs or water buckets) into the background
+- **Full 9-Link / 6-Edge Quadrilateral 2D Radio Tomographic Imaging (RTI)** with cached Fresnel weight matrices, SNR-weighted edge fusion, **iterative CLEAN edge-deconvolution** (eliminates opposite-endpoint double counting), and a **2D Constant-Velocity Kalman Filter** with corridor handover and birth hysteresis
+- **Spectral FFT + Trainable Machine Learning (`RandomForest`) Classifier**: record 15-second labeled scenes right from the dashboard (`Empty room`, `1 Person still`, `Person walking`, `Multiple people`, `Pet (cat / dog)`, `Microwave`) to train a model tailored to your home's exact RF walls and occupants
+- **Seated-Aware Presence, Bidirectional Pet Detection & Rigid-Shift Auto-Healer**: separates calm seated people (with breathing rate in RPM) from walking motion, detects low-mass bidirectional pet crossings, and gradually absorbs non-breathing static objects (moved chairs, water buckets, opened doors, or bumped antennas) into the background
+- **GPU-Smoothed Motion-Only Radar Dashboard**: responsive English web UI with smooth thermal glow, live visual sensitivity slider, bidirectional Fresnel link indicators, and **multi-node BLE 2D trilateration with rotating-MAC (Apple Continuity) spatial clustering**
 - **Smart Quiet Calibration & Persistent Baselines**: waits for stillness automatically before locking and persisting per-link noise floors (`data/baseline.json`) across restarts
 - **2.4 GHz RF Interference (Microwave) Guard**: detects sustained simultaneous broadband phase-jitter & dynamic spikes across the mesh and pauses tracking to prevent phantom targets
 - **24-Hour Accumulated Traffic Heatmap & RF Wall Attenuation Scanner**: visualize daily indoor activity patterns or walk with the ESP32-C3 Mini to map excess wall path-loss (dB)
-- **Wi-Fi CSI + BLE Sensor Fusion**: multi-node BLE RSSI trilateration with stationary-vs-mobile RSSI variance classification combined with CSI to separate **known people/pets** from **unknown presence**
 - **Full Wireless OTA Updates** across all 3 nodes (ArduinoOTA + Web OTA on Master, plus ESP-NOW on-demand OTA wake-up for Satellites)
 
 ---

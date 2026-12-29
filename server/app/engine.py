@@ -230,6 +230,15 @@ class CsiMeshEngine:
         self._edge_ema_m: Dict[Tuple[int, int], float] = {}
         self._edge_ema_s: Dict[Tuple[int, int], float] = {}
 
+        # Cached 2D grid & Fresnel weight matrices (recomputed only when room size or node coords change)
+        self._grid_cache_key: Optional[Any] = None
+        self._gx: Optional[np.ndarray] = None
+        self._gy: Optional[np.ndarray] = None
+        self._ble_gx: Optional[np.ndarray] = None
+        self._ble_gy: Optional[np.ndarray] = None
+        self._edge_w_cache: Dict[Tuple[int, int], np.ndarray] = {}
+        self._edge_geom_cache: Dict[Tuple[int, int], Tuple[float, float, float, float, float, float]] = {}
+
         # 24-hour accumulated traffic heatmap (persisted periodically to disk)
         self.traffic_map = np.zeros((GRID_H, GRID_W), dtype=np.float32)
         self._last_traffic_save: float = time.time()
@@ -686,27 +695,81 @@ class CsiMeshEngine:
             dev.rssi_hist.append(max(dev.rssi_by_node.values()))
         dev.last_seen = now
 
+    def _ensure_grid_cache(self) -> Tuple[np.ndarray, np.ndarray]:
+        rw = float(self.store["room"]["width_m"])
+        rh = float(self.store["room"]["height_m"])
+        nodes_cfg = self.store["nodes"]
+        key = (
+            rw,
+            rh,
+            tuple(
+                (str(nid), round(float(nodes_cfg[str(nid)]["x"]), 3), round(float(nodes_cfg[str(nid)]["y"]), 3))
+                for nid in (0, 1, 2, 3)
+                if str(nid) in nodes_cfg
+            ),
+        )
+        if key == self._grid_cache_key and self._gx is not None and self._gy is not None:
+            return self._gx, self._gy
+
+        xs = np.linspace(0.0, rw, GRID_W, dtype=np.float32)
+        ys = np.linspace(0.0, rh, GRID_H, dtype=np.float32)
+        gx, gy = np.meshgrid(xs, ys)
+        self._gx, self._gy = gx, gy
+
+        bxs = np.linspace(0.4, max(0.8, rw - 0.4), 24, dtype=np.float32)
+        bys = np.linspace(0.4, max(0.8, rh - 0.4), 18, dtype=np.float32)
+        self._ble_gx, self._ble_gy = np.meshgrid(bxs, bys)
+
+        self._edge_w_cache.clear()
+        self._edge_geom_cache.clear()
+        for a in range(4):
+            for b in range(a + 1, 4):
+                p1, p2 = nodes_cfg.get(str(a)), nodes_cfg.get(str(b))
+                if not p1 or not p2:
+                    continue
+                x1, y1 = float(p1["x"]), float(p1["y"])
+                x2, y2 = float(p2["x"]), float(p2["y"])
+                llen = math.hypot(x2 - x1, y2 - y1)
+                if llen < 0.2:
+                    continue
+                d1 = np.sqrt((gx - x1) ** 2 + (gy - y1) ** 2)
+                d2 = np.sqrt((gx - x2) ** 2 + (gy - y2) ** 2)
+                excess = np.maximum(0.0, (d1 + d2) - llen)
+                sigma = max(0.32, min(0.85, 0.14 * llen))
+                self._edge_w_cache[(a, b)] = np.exp(-excess / sigma)
+                self._edge_geom_cache[(a, b)] = (x1, y1, x2, y2, llen, sigma)
+
+        self._grid_cache_key = key
+        return gx, gy
+
     def _update_ble_positions(self, now: float) -> None:
-        stale = [m for m, d in self.ble_devices.items() if now - d.last_seen > 24.0]
+        stale = [m for m, d in self.ble_devices.items() if now - d.last_seen > 16.0]
         for m in stale:
             del self.ble_devices[m]
 
+        self._ensure_grid_cache()
         tx_ref = float(self.store["settings"].get("ble_tx_ref", -58.0))
         path_n = float(self.store["settings"].get("ble_path_n", 2.4))
         nodes_cfg = self.store["nodes"]
         rw = float(self.store["room"]["width_m"])
         rh = float(self.store["room"]["height_m"])
+        bgx, bgy = self._ble_gx, self._ble_gy
 
         for dev in self.ble_devices.values():
             obs = []
             for nid, rssi in list(dev.rssi_by_node.items()):
-                if now - dev.ts_by_node.get(nid, 0.0) > 20.0:
+                if now - dev.ts_by_node.get(nid, 0.0) > 14.0:
+                    del dev.rssi_by_node[nid]
+                    dev.ts_by_node.pop(nid, None)
+                    continue
+                # Reject weak noise-floor readings (<-86 dBm) that push trilateration out to far walls
+                if rssi < -86.0:
                     continue
                 nc = nodes_cfg.get(str(nid))
                 if not nc:
                     continue
                 dist = 10.0 ** ((tx_ref - rssi) / (10.0 * path_n))
-                dist = max(0.3, min(18.0, dist))
+                dist = max(0.35, min(9.0, dist))
                 obs.append((float(nc["x"]), float(nc["y"]), dist, rssi))
 
             if not obs:
@@ -720,21 +783,29 @@ class CsiMeshEngine:
                 nx, ny, dist, _ = obs[0]
                 cx, cy = rw / 2.0, rh / 2.0
                 ang = math.atan2(cy - ny, cx - nx)
-                r = min(dist, 2.5)
-                dev.est_x = round(max(0.2, min(rw - 0.2, nx + math.cos(ang) * r)), 2)
-                dev.est_y = round(max(0.2, min(rh - 0.2, ny + math.sin(ang) * r)), 2)
+                r = min(dist, 2.2)
+                raw_x = max(0.3, min(rw - 0.3, nx + math.cos(ang) * r))
+                raw_y = max(0.3, min(rh - 0.3, ny + math.sin(ang) * r))
             else:
-                xs = np.linspace(0.3, rw - 0.3, 24)
-                ys = np.linspace(0.3, rh - 0.3, 18)
-                gx, gy = np.meshgrid(xs, ys)
-                err = np.zeros_like(gx)
+                err = np.zeros_like(bgx)
+                # Regularize gently toward the strongest-RSSI node to break 2-node mirror ambiguity
+                sx, sy, _, _ = obs[0]
+                err += 0.06 * ((bgx - sx) ** 2 + (bgy - sy) ** 2)
                 for nx, ny, dist, _ in obs:
-                    w = 1.0 / (dist + 0.5)
-                    d_grid = np.sqrt((gx - nx) ** 2 + (gy - ny) ** 2)
+                    w = 1.0 / (dist * dist + 0.6)
+                    d_grid = np.sqrt((bgx - nx) ** 2 + (bgy - ny) ** 2)
                     err += w * (d_grid - dist) ** 2
                 idx = np.unravel_index(int(np.argmin(err)), err.shape)
-                dev.est_x = round(float(gx[idx]), 2)
-                dev.est_y = round(float(gy[idx]), 2)
+                raw_x = float(bgx[idx])
+                raw_y = float(bgy[idx])
+
+            # Smooth 2D BLE position with EMA so markers don't jitter across the floorplan
+            if dev.est_x is None or dev.est_y is None:
+                dev.est_x = round(raw_x, 2)
+                dev.est_y = round(raw_y, 2)
+            else:
+                dev.est_x = round(0.65 * dev.est_x + 0.35 * raw_x, 2)
+                dev.est_y = round(0.65 * dev.est_y + 0.35 * raw_y, 2)
 
     # ========================================================================
     # Vectorized 2D Local-Maxima Peak Extractor (NMS + Weighted Local Centroid)
@@ -788,9 +859,7 @@ class CsiMeshEngine:
         thresh = float(self.store["settings"].get("motion_threshold", 1.8))
         pet_sens = float(self.store["settings"].get("pet_sensitivity", 1.0))
 
-        xs = np.linspace(0.0, rw, GRID_W, dtype=np.float32)
-        ys = np.linspace(0.0, rh, GRID_H, dtype=np.float32)
-        gx, gy = np.meshgrid(xs, ys)
+        gx, gy = self._ensure_grid_cache()
 
         active_links: List[LinkState] = [
             l for l in self.links.values() if (now - l.last_ts) < 5.0 and l.empty_baseline is not None
@@ -896,8 +965,8 @@ class CsiMeshEngine:
 
             classified_edges.append(((a_id, b_id), edge_cls, est_avg, din_avg, max_din, rpm, x1, y1, x2, y2))
 
-        edge_w_map: Dict[Tuple[int, int], np.ndarray] = {}
-        edge_geom_map: Dict[Tuple[int, int], Tuple[float, float, float, float, float, float]] = {}
+        edge_w_map = self._edge_w_cache
+        edge_geom_map = self._edge_geom_cache
         active_pairs_this_tick: List[Tuple[int, int]] = []
 
         for (a_id, b_id), edge_cls, est_avg, din_avg, max_din, rpm, x1, y1, x2, y2 in classified_edges:
@@ -906,14 +975,9 @@ class CsiMeshEngine:
                 edge_cls = "EMPTY"
 
             pair = (a_id, b_id)
-            link_len = math.hypot(x2 - x1, y2 - y1)
-            d1 = np.sqrt((gx - x1) ** 2 + (gy - y1) ** 2)
-            d2 = np.sqrt((gx - x2) ** 2 + (gy - y2) ** 2)
-            excess = np.maximum(0.0, (d1 + d2) - link_len)
-            sigma = max(0.32, min(0.85, 0.14 * link_len))
-            weight = np.exp(-excess / sigma)
-            edge_w_map[pair] = weight
-            edge_geom_map[pair] = (x1, y1, x2, y2, link_len, sigma)
+            weight = edge_w_map.get(pair)
+            if weight is None:
+                continue
             active_pairs_this_tick.append(pair)
 
             # Empty edges naturally dilute overlapping corners in w_den
@@ -1535,6 +1599,7 @@ class CsiMeshEngine:
         for mac, d in sorted(self.ble_devices.items(), key=lambda kv: max(kv[1].rssi_by_node.values(), default=-120), reverse=True)[:25]:
             kb = known_ble.get(mac)
             rssi_std = round(float(np.std(d.rssi_hist)), 2) if len(d.rssi_hist) >= 4 else 0.0
+            valid_obs = sum(1 for v in d.rssi_by_node.values() if v >= -86.0)
             ble_out.append({
                 "mac": mac,
                 "vendor": d.vendor,
@@ -1542,7 +1607,7 @@ class CsiMeshEngine:
                 "name": kb["name"] if kb else "",
                 "kind": kb.get("kind", "person") if kb else "unknown",
                 "rssi_by_node": {str(k): round(v, 1) for k, v in d.rssi_by_node.items()},
-                "observers": len(d.rssi_by_node),
+                "observers": valid_obs,
                 "x": d.est_x,
                 "y": d.est_y,
                 "dist_m": d.est_dist_m,

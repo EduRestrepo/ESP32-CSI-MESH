@@ -494,30 +494,73 @@ function drawMap() {
   });
 
   if (document.getElementById('chkBle').checked) {
-    (state.ble || []).forEach(b => {
-      if (b.x == null || b.y == null) return;
-      // Show tagged devices, multi-node triangulated devices, or strong nearby single-node devices (<2.5m)
-      const isClose = (b.dist_m != null && b.dist_m <= 2.5);
-      if (!b.known && b.observers < 2 && !isClose) return;
-      const [bx, by] = tf.toPx(b.x, b.y);
-      const sz = b.known ? 6 : (b.observers >= 2 ? 4.8 : 3.8);
+    // 1) Draw known/tagged BLE devices individually in green
+    const rawBle = (state.ble || []).filter(b => b.x != null && b.y != null);
+    const anonClusters = [];
+
+    rawBle.forEach(b => {
+      if (b.known) {
+        const [bx, by] = tf.toPx(b.x, b.y);
+        mapCtx.save();
+        mapCtx.translate(bx, by);
+        mapCtx.rotate(Math.PI / 4);
+        mapCtx.fillStyle = '#22c55e';
+        mapCtx.strokeStyle = '#060a13';
+        mapCtx.lineWidth = 1.2;
+        mapCtx.fillRect(-6, -6, 12, 12);
+        mapCtx.strokeRect(-6, -6, 12, 12);
+        mapCtx.restore();
+        mapCtx.fillStyle = '#86efac';
+        mapCtx.font = 'bold 10px system-ui';
+        mapCtx.fillText(b.name, bx + 8, by + 3);
+        return;
+      }
+      // 2) Only plot multi-node triangulated anonymous devices (>=2 strong observers)
+      //    and cluster same-vendor rotating MACs (e.g. Apple Continuity RPAs) within 2.2 m
+      if (b.observers < 2) return;
+      const w = 1.0 / ((b.dist_m || 3.0) + 0.4);
+      let merged = false;
+      for (const cl of anonClusters) {
+        if (cl.vendor === b.vendor && Math.hypot(cl.x - b.x, cl.y - b.y) <= 2.2) {
+          const nw = cl.w + w;
+          cl.x = (cl.x * cl.w + b.x * w) / nw;
+          cl.y = (cl.y * cl.w + b.y * w) / nw;
+          cl.w = nw;
+          cl.count += 1;
+          cl.dist = Math.min(cl.dist, b.dist_m || 9.9);
+          cl.stationary = cl.stationary && !!b.stationary;
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) {
+        anonClusters.push({
+          vendor: b.vendor || 'BLE',
+          x: b.x, y: b.y, w,
+          count: 1,
+          dist: b.dist_m != null ? b.dist_m : 9.9,
+          stationary: !!b.stationary,
+        });
+      }
+    });
+
+    anonClusters.forEach(cl => {
+      const [bx, by] = tf.toPx(cl.x, cl.y);
+      const sz = cl.count > 1 ? 5.5 : 4.5;
       mapCtx.save();
       mapCtx.translate(bx, by);
       mapCtx.rotate(Math.PI / 4);
-      mapCtx.fillStyle = b.known ? '#22c55e' : (b.stationary ? 'rgba(148,163,184,0.75)' : '#38bdf8');
+      mapCtx.fillStyle = cl.stationary ? 'rgba(148,163,184,0.75)' : '#38bdf8';
       mapCtx.strokeStyle = '#060a13';
       mapCtx.lineWidth = 1.2;
       mapCtx.fillRect(-sz, -sz, sz * 2, sz * 2);
       mapCtx.strokeRect(-sz, -sz, sz * 2, sz * 2);
       mapCtx.restore();
-      if (b.known) {
-        mapCtx.fillStyle = '#86efac';
-        mapCtx.font = 'bold 10px system-ui';
-        mapCtx.fillText(b.name, bx + 8, by + 3);
-      } else if (b.dist_m != null && b.dist_m <= 3.5 && b.vendor && b.vendor !== 'Generic') {
-        mapCtx.fillStyle = 'rgba(125,211,252,0.85)';
+      if (cl.dist <= 4.5 && cl.vendor !== 'Generic') {
+        mapCtx.fillStyle = 'rgba(125,211,252,0.90)';
         mapCtx.font = '10px system-ui';
-        mapCtx.fillText(`${b.vendor} ${b.dist_m}m`, bx + 7, by + 3);
+        const suffix = cl.count > 1 ? ` ×${cl.count}` : '';
+        mapCtx.fillText(`${cl.vendor}${suffix} (${cl.dist.toFixed(1)}m)`, bx + 8, by + 3);
       }
     });
   }
