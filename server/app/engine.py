@@ -523,13 +523,19 @@ class CsiMeshEngine:
                 link.empty_baseline = 0.996 * link.empty_baseline + 0.004 * norm_subs
                 link.noise_floor_dyn = 0.995 * link.noise_floor_dyn + 0.005 * max(0.4, raw_dyn_rms)
                 link.still_no_breath_since = 0.0
-            elif link.dynamic_smooth < 0.38 and link.breath_energy < 0.16 and link.static_smooth > 0.65:
-                # Inanimate static object filter (e.g., water bucket / moved chair / stale door state):
-                # Requires >18s of continuous stillness AND zero breathing energy before absorbing into background!
+            elif (
+                (link.dynamic_smooth < 0.38 and link.breath_energy < 0.16 and link.static_smooth > 0.65)
+                or (link.static_smooth > 3.5 and link.dynamic_smooth < 0.50 and (link.dynamic_smooth / (link.static_smooth + 1e-3)) < 0.075)
+            ):
+                # Inanimate static object / door-change / bumped-antenna auto-healer:
+                # 1) Small non-breathing object (water bucket / chair): absorbs after 18s.
+                # 2) Huge rigidly frozen offset (e.g. node bumped 2cm = lambda/4 or door opened):
+                #    din/est < 0.075 continuously for 25s (living seated people have din/est >= 0.10-0.25!).
+                req_s = 25.0 if link.static_smooth > 3.5 and link.breath_energy >= 0.16 else 18.0
                 if link.still_no_breath_since == 0.0:
                     link.still_no_breath_since = now
-                elif now - link.still_no_breath_since >= 18.0:
-                    link.empty_baseline = 0.985 * link.empty_baseline + 0.015 * norm_subs
+                elif now - link.still_no_breath_since >= req_s:
+                    link.empty_baseline = 0.980 * link.empty_baseline + 0.020 * norm_subs
             else:
                 link.still_no_breath_since = 0.0
 
@@ -986,7 +992,8 @@ class CsiMeshEngine:
                         cs_num += edge_w_map[pair] * rem_s[pair]
                 cm_field = cm_num / w_den
                 cs_field = cs_num / w_den
-                ch_field = np.maximum(cm_field, cs_field) + 0.20 * np.minimum(cm_field, cs_field)
+                # Prioritize real active motion (1.25x) so a walking person is never hijacked by a static offset
+                ch_field = np.maximum(cm_field * 1.25, cs_field) + 0.15 * np.minimum(cm_field, cs_field)
 
                 peak_val = float(np.max(ch_field))
                 min_req = 0.36 if it == 0 else 0.38
