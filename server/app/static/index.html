@@ -139,7 +139,8 @@
         <span><span class="dot PERSON_MOVING"></span>Person moving</span>
         <span><span class="dot PERSON_STILL"></span>Person still / breathing</span>
         <span><span class="dot PET"></span>Pet (cat / dog)</span>
-        <span><span class="dot on"></span>Known BLE</span>
+        <span><span style="color:#38bdf8;margin-right:4px">◆</span>BLE nearby</span>
+        <span><span style="color:#22c55e;margin-right:4px">◆</span>Known BLE</span>
       </div>
       <div class="toolbar" style="margin-top:8px;margin-bottom:0">
         <span>Floorplan (m):</span>
@@ -495,16 +496,28 @@ function drawMap() {
   if (document.getElementById('chkBle').checked) {
     (state.ble || []).forEach(b => {
       if (b.x == null || b.y == null) return;
-      // In "Solo movimiento" mode, hide unlabeled random BLE dots so they don't look like radar ghosts
-      if (motionOnly && !b.known) return;
-      if (!b.known && b.observers < 2) return;
+      // Show tagged devices, multi-node triangulated devices, or strong nearby single-node devices (<2.5m)
+      const isClose = (b.dist_m != null && b.dist_m <= 2.5);
+      if (!b.known && b.observers < 2 && !isClose) return;
       const [bx, by] = tf.toPx(b.x, b.y);
-      mapCtx.fillStyle = b.known ? '#22c55e' : '#38bdf8';
-      mapCtx.beginPath(); mapCtx.arc(bx, by, b.known ? 5.5 : 3.5, 0, Math.PI * 2); mapCtx.fill();
+      const sz = b.known ? 6 : (b.observers >= 2 ? 4.8 : 3.8);
+      mapCtx.save();
+      mapCtx.translate(bx, by);
+      mapCtx.rotate(Math.PI / 4);
+      mapCtx.fillStyle = b.known ? '#22c55e' : (b.stationary ? 'rgba(148,163,184,0.75)' : '#38bdf8');
+      mapCtx.strokeStyle = '#060a13';
+      mapCtx.lineWidth = 1.2;
+      mapCtx.fillRect(-sz, -sz, sz * 2, sz * 2);
+      mapCtx.strokeRect(-sz, -sz, sz * 2, sz * 2);
+      mapCtx.restore();
       if (b.known) {
         mapCtx.fillStyle = '#86efac';
+        mapCtx.font = 'bold 10px system-ui';
+        mapCtx.fillText(b.name, bx + 8, by + 3);
+      } else if (b.dist_m != null && b.dist_m <= 3.5 && b.vendor && b.vendor !== 'Generic') {
+        mapCtx.fillStyle = 'rgba(125,211,252,0.85)';
         mapCtx.font = '10px system-ui';
-        mapCtx.fillText(b.name, bx + 7, by + 3);
+        mapCtx.fillText(`${b.vendor} ${b.dist_m}m`, bx + 7, by + 3);
       }
     });
   }
