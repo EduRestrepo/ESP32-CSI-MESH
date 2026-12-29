@@ -1,0 +1,839 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ESP32-CSI Mesh + BLE · Tomografía RF 2D + ML</title>
+<style>
+  :root {
+    --bg:#060a13; --panel:#0d1526; --panel2:#09101f; --border:#1c2b4a;
+    --text:#e6eeff; --muted:#8da2cc; --accent:#38bdf8;
+    --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444; --purple:#a855f7;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding:14px; }
+  .wrap { max-width:1480px; margin:0 auto; }
+  header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; }
+  h1 { margin:0; font-size:1.18rem; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .badge { font-size:.78rem; padding:5px 12px; border-radius:999px; border:1px solid var(--border); background:#13203b; font-weight:600; }
+  .badge.PERSON_MOVING { background:rgba(239,68,68,.2); color:#fca5a5; border-color:var(--bad); }
+  .badge.PERSON_STILL { background:rgba(168,85,247,.22); color:#d8b4fe; border-color:var(--purple); }
+  .badge.PET { background:rgba(245,158,11,.22); color:#fcd34d; border-color:var(--warn); }
+  .badge.RF_INTERFERENCE { background:rgba(239,68,68,.35); color:#fecaca; border-color:#ef4444; }
+  .badge.FAN_NOISE { background:rgba(56,189,248,.16); color:#7dd3fc; border-color:var(--accent); }
+  .badge.EMPTY { background:rgba(34,197,94,.14); color:#86efac; border-color:var(--ok); }
+  .alert-bar { display:none; padding:10px 14px; border-radius:10px; margin-bottom:12px; font-size:.85rem; font-weight:600; }
+  .alert-bar.rf { display:block; background:rgba(239,68,68,.22); border:1px solid #ef4444; color:#fecaca; }
+  .alert-bar.cal { display:block; background:rgba(56,189,248,.18); border:1px solid #38bdf8; color:#bae6fd; }
+  .controls { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  button, select, input { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:6px 11px; font-size:.81rem; }
+  button { cursor:pointer; font-weight:600; -webkit-tap-highlight-color:transparent; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:#0ea5e9; border-color:#0ea5e9; color:#04101f; }
+  button.ok { background:#16a34a; border-color:#22c55e; color:#fff; }
+  button.active { background:#1d4ed8; border-color:#60a5fa; color:#fff; }
+  button.danger { border-color:#7f1d1d; color:#fca5a5; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:10px; margin-bottom:12px; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:10px 12px; }
+  .card .lbl { font-size:.68rem; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .card .val { font-size:1.12rem; font-weight:700; margin-top:3px; font-variant-numeric:tabular-nums; }
+  .main-grid { display:grid; grid-template-columns:1.55fr 1fr; gap:14px; margin-bottom:14px; }
+  .panel { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:12px; }
+  .panel-hdr { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:9px; }
+  .panel-title { font-size:.92rem; font-weight:700; }
+  .toolbar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:8px; font-size:.78rem; color:var(--muted); }
+  .toolbar label { display:inline-flex; align-items:center; gap:6px; cursor:pointer; padding:6px 10px; border-radius:8px; border:1px solid var(--border); background:var(--panel2); color:var(--text); user-select:none; -webkit-tap-highlight-color:transparent; }
+  .toolbar label:has(input:checked) { border-color:var(--accent); background:#102242; }
+  .toolbar label input[type="checkbox"] { width:16px; height:16px; margin:0; accent-color:var(--accent); cursor:pointer; }
+  canvas { width:100%; display:block; border-radius:8px; background:#050912; }
+  #mapCanvas { height:470px; cursor:crosshair; touch-action:none; }
+  #subCanvas { height:170px; }
+  #fftCanvas { height:170px; }
+  .sub-grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-bottom:14px; }
+  .node-row, .link-row, .target-row { display:flex; justify-content:space-between; align-items:center; padding:6px 9px; border-radius:8px; background:var(--panel2); border:1px solid var(--border); margin-bottom:5px; font-size:.8rem; }
+  .link-row { cursor:pointer; }
+  .link-row.selected { border-color:var(--accent); background:#0f203d; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
+  .dot.on { background:var(--ok); box-shadow:0 0 8px var(--ok); }
+  .dot.sim { background:var(--warn); box-shadow:0 0 8px var(--warn); }
+  .dot.off { background:#475569; }
+  .dot.PERSON_MOVING { background:#ef4444; box-shadow:0 0 8px #ef4444; }
+  .dot.PERSON_STILL { background:#a855f7; box-shadow:0 0 8px #a855f7; }
+  .dot.PET { background:#f59e0b; box-shadow:0 0 8px #f59e0b; }
+  table { width:100%; border-collapse:collapse; font-size:.77rem; }
+  th, td { text-align:left; padding:5px 7px; border-bottom:1px solid #16223c; }
+  th { color:var(--muted); font-weight:600; font-size:.69rem; text-transform:uppercase; }
+  .ble-scroll { max-height:200px; overflow-y:auto; }
+  .muted { color:var(--muted); font-size:.76rem; }
+  .pill { padding:2px 7px; border-radius:999px; font-size:.68rem; font-weight:600; background:#172544; }
+  .legend { display:flex; gap:12px; flex-wrap:wrap; font-size:.74rem; color:var(--muted); margin-top:6px; }
+  .ml-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:8px; margin:8px 0; }
+  .ml-btn { display:flex; justify-content:space-between; align-items:center; padding:8px 10px; background:var(--panel2); border:1px solid var(--border); border-radius:8px; font-size:.79rem; }
+  .ml-btn.rec { border-color:#ef4444; background:rgba(239,68,68,.18); }
+  @media (max-width: 1020px) {
+    .main-grid, .sub-grid { grid-template-columns:1fr; }
+    #mapCanvas { height:360px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>
+      <span>ESP32-CSI Mesh + BLE · Tomografía RF 2D + ML</span>
+      <span class="badge EMPTY" id="globalBadge">Conectando...</span>
+    </h1>
+    <div class="controls">
+      <button class="primary" id="btnRecal" title="Espera calma automática y guarda la referencia de sala vacía en disco">Recalibrar sala vacía</button>
+      <label class="muted">Umbral: <b id="lblThresh">1.8</b>
+        <input type="range" id="rngThresh" min="0.5" max="6" step="0.1" value="1.8" style="width:74px">
+      </label>
+      <label class="muted">Mascotas: <b id="lblPet">1.0</b>
+        <input type="range" id="rngPet" min="0.5" max="2.2" step="0.1" value="1.0" style="width:66px">
+      </label>
+      <select id="selSim">
+        <option value="off">Simulador: OFF (Real)</option>
+        <option value="multi">Demo: 2 Personas + Mascota</option>
+        <option value="walking">Demo: 1 Persona caminando</option>
+        <option value="breathing">Demo: 1 Persona quieta</option>
+        <option value="pet">Demo: Mascota</option>
+      </select>
+    </div>
+  </header>
+
+  <div id="alertBar" class="alert-bar"></div>
+
+  <div class="kpis">
+    <div class="card"><div class="lbl">Personas moviéndose</div><div class="val" id="kpiMov" style="color:#fca5a5">0</div></div>
+    <div class="card"><div class="lbl">Personas quietas / resp.</div><div class="val" id="kpiStill" style="color:#d8b4fe">0</div></div>
+    <div class="card"><div class="lbl">Mascotas (gato/perro)</div><div class="val" id="kpiPets" style="color:#fcd34d">0</div></div>
+    <div class="card"><div class="lbl">Predicción ML</div><div class="val" id="kpiMl" style="font-size:.95rem;color:#7dd3fc">Sin entrenar</div></div>
+    <div class="card"><div class="lbl">Respiración / Enlaces</div><div class="val" id="kpiMesh">- / 0</div></div>
+    <div class="card"><div class="lbl">BLE / UDP RX</div><div class="val" id="kpiBleUdp">0 / 0</div></div>
+  </div>
+
+  <div class="main-grid">
+    <!-- MAPA 2D INTERACTIVO -->
+    <div class="panel">
+      <div class="panel-hdr">
+        <div class="panel-title">Mapa 2D · Kalman Multi-Objetivo + Tránsito 24h + Paredes + BLE</div>
+        <div class="muted" id="mapHint">Arrastra nodos para colocarlos según tu vivienda</div>
+      </div>
+      <div class="toolbar">
+        <button id="modeNodes" class="active">Mover nodos</button>
+        <button id="btnAutoLayout" class="primary">Auto-ubicar (RSSI)</button>
+        <button id="modeWalls">Dibujar paredes</button>
+        <button id="modeScan">Escáner obstáculos</button>
+        <button id="btnUndoWall">Deshacer pared</button>
+        <button id="btnClearScan" class="danger">Limpiar escáner</button>
+        <button id="btnClearTraffic" class="danger">Limpiar 24h</button>
+      </div>
+      <div class="toolbar">
+        <label><input type="checkbox" id="chkHeat" checked> Heatmap RTI</label>
+        <label><input type="checkbox" id="chkLinks" checked> Enlaces Fresnel</label>
+        <label><input type="checkbox" id="chkTraffic"> Tránsito 24h</label>
+        <label><input type="checkbox" id="chkAtten" checked> Obstáculos RF</label>
+        <label><input type="checkbox" id="chkBle" checked> BLE 2D</label>
+      </div>
+      <canvas id="mapCanvas"></canvas>
+      <div class="legend">
+        <span><span class="dot PERSON_MOVING"></span>Persona moviéndose</span>
+        <span><span class="dot PERSON_STILL"></span>Persona quieta / respiración</span>
+        <span><span class="dot PET"></span>Mascota (gato / perro)</span>
+        <span><span class="dot on"></span>BLE conocido</span>
+      </div>
+      <div class="toolbar" style="margin-top:8px;margin-bottom:0">
+        <span>Plano (m):</span>
+        <input id="inW" type="number" step="0.5" min="3" max="30" style="width:65px"> ×
+        <input id="inH" type="number" step="0.5" min="3" max="30" style="width:65px">
+        <button id="btnSaveRoom">Aplicar</button>
+        <span class="muted" id="scanInfo"></span>
+      </div>
+    </div>
+
+    <!-- PANELES LATERALES -->
+    <div style="display:flex;flex-direction:column;gap:12px">
+      <div class="panel">
+        <div class="panel-hdr">
+          <div class="panel-title">Objetivos Confirmados (Filtro Kalman 2D)</div>
+          <span class="muted" id="zoneSummary"></span>
+        </div>
+        <div id="targetsList"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-hdr">
+          <div class="panel-title">Malla ESP-NOW y Enlaces CSI (hasta 9 enlaces / 6 aristas)</div>
+          <span class="muted">Clic en enlace → FFT</span>
+        </div>
+        <div id="nodesList"></div>
+        <div style="margin-top:8px;max-height:165px;overflow-y:auto" id="linksList"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-hdr">
+          <div class="panel-title">Fusión Bluetooth (BLE)</div>
+          <span class="muted">Etiqueta móviles, relojes o collares</span>
+        </div>
+        <div class="ble-scroll">
+          <table>
+            <thead>
+              <tr><th>Dispositivo / MAC</th><th>Fabricante</th><th>RSSI Nodos</th><th>Dist.</th><th></th></tr>
+            </thead>
+            <tbody id="bleBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- BLOQUE 2: ENTRENADOR ML LOCAL (PERSONAS · QUIETAS · MASCOTAS · MICROONDAS) -->
+  <div class="panel" style="margin-bottom:14px">
+    <div class="panel-hdr">
+      <div class="panel-title">Clasificador ML Entrenable (RandomForest calibrado a tu casa)</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <span class="muted" id="mlStatus">Graba 15 s de al menos 2 escenas y pulsa Entrenar</span>
+        <button class="ok" id="btnMlTrain">Entrenar modelo ML</button>
+        <button class="danger" id="btnMlClear">Borrar dataset</button>
+      </div>
+    </div>
+    <div class="ml-grid" id="mlButtons"></div>
+    <div class="muted" id="mlProbs"></div>
+  </div>
+
+  <!-- SUBPORTADORAS OFDM + ESPECTRO FFT -->
+  <div class="sub-grid">
+    <div class="panel">
+      <div class="panel-hdr">
+        <div class="panel-title">Subportadoras OFDM — Enlace <span id="selLinkLbl">-</span></div>
+        <span class="muted">Azul: actual · Gris: referencia sala vacía</span>
+      </div>
+      <canvas id="subCanvas"></canvas>
+    </div>
+    <div class="panel">
+      <div class="panel-hdr">
+        <div class="panel-title">Espectro FFT (Respiración · Caminar · Mascota/Ventilador)</div>
+        <span class="muted">Morado: Resp | Rojo: Persona | Ámbar: Mascota/Rápido</span>
+      </div>
+      <canvas id="fftCanvas"></canvas>
+    </div>
+  </div>
+</div>
+
+<script>
+let state = null;
+let mode = 'nodes';
+let selectedLinkKey = null;
+let dragNodeId = null;
+let dragX = 0, dragY = 0;
+let pinnedNodes = {};
+let drawWallStart = null;
+let drawWallCurr = null;
+let roomInitDone = false;
+let lastDomRenderMs = 0;
+let lastBleHtml = '', lastNodesHtml = '', lastLinksHtml = '', lastTargetsHtml = '', lastMlHtml = '';
+
+const mapCv = document.getElementById('mapCanvas');
+const mapCtx = mapCv.getContext('2d');
+const subCv = document.getElementById('subCanvas');
+const subCtx = subCv.getContext('2d');
+const fftCv = document.getElementById('fftCanvas');
+const fftCtx = fftCv.getContext('2d');
+
+const KIND_STYLE = {
+  PERSON_MOVING: { color: '#ef4444', halo: 'rgba(239,68,68,0.28)', label: 'Persona (mov.)' },
+  PERSON_STILL:  { color: '#a855f7', halo: 'rgba(168,85,247,0.28)', label: 'Persona (quieta)' },
+  PET:           { color: '#f59e0b', halo: 'rgba(245,158,11,0.30)', label: 'Mascota' },
+};
+
+function prepCanvas(cv, ctx) {
+  const dpr = window.devicePixelRatio || 1;
+  const r = cv.getBoundingClientRect();
+  if (!r.width || !r.height) return { w: 0, h: 0 };
+  if (cv.width !== Math.round(r.width * dpr) || cv.height !== Math.round(r.height * dpr)) {
+    cv.width = Math.round(r.width * dpr);
+    cv.height = Math.round(r.height * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { w: r.width, h: r.height };
+}
+
+function getMapTransform(w, h) {
+  const pad = 28;
+  const rw = state ? state.room.width_m : 10;
+  const rh = state ? state.room.height_m : 7.5;
+  const scale = Math.min((w - pad * 2) / rw, (h - pad * 2) / rh);
+  const ox = (w - rw * scale) / 2;
+  const oy = (h - rh * scale) / 2;
+  return {
+    rw, rh, scale, ox, oy,
+    toPx: (xm, ym) => [ox + xm * scale, oy + ym * scale],
+    toM: (px, py) => [
+      Math.max(0.1, Math.min(rw - 0.1, (px - ox) / scale)),
+      Math.max(0.1, Math.min(rh - 0.1, (py - oy) / scale))
+    ]
+  };
+}
+
+function heatColor(v) {
+  if (v < 0.08) return 'rgba(0,0,0,0)';
+  const a = Math.min(0.68, v * 0.72);
+  if (v < 0.4) return `rgba(56,189,248,${a.toFixed(2)})`;
+  if (v < 0.7) return `rgba(245,158,11,${a.toFixed(2)})`;
+  return `rgba(239,68,68,${a.toFixed(2)})`;
+}
+
+function drawMap() {
+  const { w, h } = prepCanvas(mapCv, mapCtx);
+  if (!w || !state) return;
+  const tf = getMapTransform(w, h);
+  mapCtx.clearRect(0, 0, w, h);
+
+  const [x0, y0] = tf.toPx(0, 0);
+  const [x1, y1] = tf.toPx(tf.rw, tf.rh);
+  mapCtx.fillStyle = '#070d1c';
+  mapCtx.fillRect(x0, y0, x1 - x0, y1 - y0);
+
+  mapCtx.strokeStyle = 'rgba(148,163,184,0.12)';
+  mapCtx.lineWidth = 1;
+  mapCtx.font = '10px system-ui, sans-serif';
+  mapCtx.fillStyle = '#64748b';
+  for (let xm = 0; xm <= tf.rw; xm += 1) {
+    const [px] = tf.toPx(xm, 0);
+    mapCtx.beginPath(); mapCtx.moveTo(px, y0); mapCtx.lineTo(px, y1); mapCtx.stroke();
+    mapCtx.fillText(xm + 'm', px + 2, y1 + 12);
+  }
+  for (let ym = 0; ym <= tf.rh; ym += 1) {
+    const [, py] = tf.toPx(0, ym);
+    mapCtx.beginPath(); mapCtx.moveTo(x0, py); mapCtx.lineTo(x1, py); mapCtx.stroke();
+    mapCtx.fillText(ym + 'm', x0 - 22, py + 3);
+  }
+
+  (state.zones || []).forEach(z => {
+    const [zx1, zy1] = tf.toPx(z.x1, z.y1);
+    const [zx2, zy2] = tf.toPx(z.x2, z.y2);
+    const occ = state.zone_occupancy && state.zone_occupancy[z.name] && state.zone_occupancy[z.name].occupied;
+    mapCtx.strokeStyle = occ ? 'rgba(34,197,94,0.35)' : 'rgba(56,189,248,0.15)';
+    mapCtx.setLineDash([4, 4]);
+    mapCtx.strokeRect(zx1, zy1, zx2 - zx1, zy2 - zy1);
+    mapCtx.setLineDash([]);
+    mapCtx.fillStyle = occ ? '#86efac' : 'rgba(148,163,184,0.45)';
+    mapCtx.font = '11px system-ui, sans-serif';
+    mapCtx.fillText(z.name + (occ ? ' ●' : ''), zx1 + 6, zy1 + 15);
+  });
+
+  // Capa Tránsito 24h (verde-esmeralda / dorado acumulado)
+  if (document.getElementById('chkTraffic').checked && state.traffic_24h) {
+    const tg = state.traffic_24h;
+    const gh = tg.length, gw = tg[0].length;
+    const cw = (x1 - x0) / gw, ch = (y1 - y0) / gh;
+    for (let r = 0; r < gh; r++) {
+      for (let c = 0; c < gw; c++) {
+        const val = tg[r][c];
+        if (val > 0.08) {
+          mapCtx.fillStyle = `rgba(34,197,94,${(val * 0.50).toFixed(2)})`;
+          mapCtx.fillRect(x0 + c * cw, y0 + r * ch, cw + 0.6, ch + 0.6);
+        }
+      }
+    }
+  }
+
+  // Capa Obstáculos RF
+  if (document.getElementById('chkAtten').checked && state.attenuation_grid) {
+    const grid = state.attenuation_grid;
+    const gh = grid.length, gw = grid[0].length;
+    const cw = (x1 - x0) / gw, ch = (y1 - y0) / gh;
+    for (let r = 0; r < gh; r++) {
+      for (let c = 0; c < gw; c++) {
+        const val = grid[r][c];
+        if (val > 0.15) {
+          mapCtx.fillStyle = `rgba(168,85,247,${(val * 0.42).toFixed(2)})`;
+          mapCtx.fillRect(x0 + c * cw, y0 + r * ch, cw + 0.6, ch + 0.6);
+        }
+      }
+    }
+  }
+
+  // Capa Heatmap RTI en vivo
+  if (document.getElementById('chkHeat').checked && state.heatmap) {
+    const hm = state.heatmap;
+    const gh = hm.length, gw = hm[0].length;
+    const cw = (x1 - x0) / gw, ch = (y1 - y0) / gh;
+    for (let r = 0; r < gh; r++) {
+      for (let c = 0; c < gw; c++) {
+        const v = hm[r][c];
+        if (v >= 0.08) {
+          mapCtx.fillStyle = heatColor(v);
+          mapCtx.fillRect(x0 + c * cw, y0 + r * ch, cw + 0.6, ch + 0.6);
+        }
+      }
+    }
+  }
+
+  mapCtx.strokeStyle = '#cbd5e1';
+  mapCtx.lineWidth = 3;
+  mapCtx.lineCap = 'round';
+  (state.walls || []).forEach(wl => {
+    const [wx1, wy1] = tf.toPx(wl.x1, wl.y1);
+    const [wx2, wy2] = tf.toPx(wl.x2, wl.y2);
+    mapCtx.beginPath(); mapCtx.moveTo(wx1, wy1); mapCtx.lineTo(wx2, wy2); mapCtx.stroke();
+  });
+  if (drawWallStart && drawWallCurr) {
+    const [wx1, wy1] = tf.toPx(drawWallStart[0], drawWallStart[1]);
+    const [wx2, wy2] = tf.toPx(drawWallCurr[0], drawWallCurr[1]);
+    mapCtx.strokeStyle = '#38bdf8';
+    mapCtx.setLineDash([6, 4]);
+    mapCtx.beginPath(); mapCtx.moveTo(wx1, wy1); mapCtx.lineTo(wx2, wy2); mapCtx.stroke();
+    mapCtx.setLineDash([]);
+  }
+
+  const nodeMap = {};
+  state.nodes.forEach(n => nodeMap[n.id] = n);
+  if (document.getElementById('chkLinks').checked) {
+    state.links.filter(l => l.active).forEach(l => {
+      const a = nodeMap[l.tx], b = nodeMap[l.rx];
+      if (!a || !b) return;
+      const [ax, ay] = tf.toPx(a.x, a.y);
+      const [bx, by] = tf.toPx(b.x, b.y);
+      const st = KIND_STYLE[l.class];
+      mapCtx.strokeStyle = st ? st.color : 'rgba(56,189,248,0.38)';
+      mapCtx.lineWidth = (l.key === selectedLinkKey) ? 3.5 : (st ? 2.4 : 1.3);
+      mapCtx.beginPath(); mapCtx.moveTo(ax, ay); mapCtx.lineTo(bx, by); mapCtx.stroke();
+    });
+  }
+
+  (state.targets || []).forEach(t => {
+    const st = KIND_STYLE[t.kind] || KIND_STYLE.PERSON_MOVING;
+    if (t.trail && t.trail.length > 1) {
+      mapCtx.strokeStyle = st.halo;
+      mapCtx.lineWidth = 2.2;
+      mapCtx.beginPath();
+      t.trail.forEach((pt, idx) => {
+        const [px, py] = tf.toPx(pt.x, pt.y);
+        idx === 0 ? mapCtx.moveTo(px, py) : mapCtx.lineTo(px, py);
+      });
+      mapCtx.stroke();
+    }
+    const [tx, ty] = tf.toPx(t.x, t.y);
+    mapCtx.fillStyle = st.halo;
+    mapCtx.beginPath(); mapCtx.arc(tx, ty, t.kind === 'PET' ? 14 : 19, 0, Math.PI * 2); mapCtx.fill();
+    mapCtx.fillStyle = st.color;
+    mapCtx.beginPath(); mapCtx.arc(tx, ty, t.kind === 'PET' ? 5.5 : 7, 0, Math.PI * 2); mapCtx.fill();
+
+    const tag = `#${t.id} ${t.ble_name ? t.ble_name : st.label}` + (t.breath_rpm > 0 ? ` (${t.breath_rpm}rpm)` : '');
+    mapCtx.fillStyle = '#fff';
+    mapCtx.font = 'bold 11px system-ui';
+    mapCtx.fillText(tag, tx + 10, ty - 7);
+  });
+
+  if (document.getElementById('chkBle').checked) {
+    (state.ble || []).forEach(b => {
+      if (b.x == null || b.y == null) return;
+      if (!b.known && b.observers < 2) return;
+      const [bx, by] = tf.toPx(b.x, b.y);
+      mapCtx.fillStyle = b.known ? '#22c55e' : '#38bdf8';
+      mapCtx.beginPath(); mapCtx.arc(bx, by, b.known ? 5.5 : 3.5, 0, Math.PI * 2); mapCtx.fill();
+      if (b.known) {
+        mapCtx.fillStyle = '#86efac';
+        mapCtx.font = '10px system-ui';
+        mapCtx.fillText(b.name, bx + 7, by + 3);
+      }
+    });
+  }
+
+  state.nodes.forEach(n => {
+    const [nx, ny] = tf.toPx(n.x, n.y);
+    const col = n.online ? (n.simulated ? '#f59e0b' : '#22c55e') : '#64748b';
+    mapCtx.fillStyle = '#091124';
+    mapCtx.strokeStyle = col;
+    mapCtx.lineWidth = 2.5;
+    mapCtx.beginPath(); mapCtx.arc(nx, ny, 11, 0, Math.PI * 2); mapCtx.fill(); mapCtx.stroke();
+    mapCtx.fillStyle = '#fff';
+    mapCtx.font = 'bold 10px system-ui';
+    mapCtx.textAlign = 'center';
+    mapCtx.textBaseline = 'middle';
+    mapCtx.fillText('N' + n.id, nx, ny);
+    mapCtx.textAlign = 'left';
+    mapCtx.textBaseline = 'alphabetic';
+    mapCtx.fillStyle = '#cbd5e1';
+    mapCtx.font = '10px system-ui';
+    mapCtx.fillText(n.name, nx + 14, ny + 3);
+  });
+}
+
+function drawSubcarriers(link) {
+  const { w, h } = prepCanvas(subCv, subCtx);
+  if (!w) return;
+  subCtx.clearRect(0, 0, w, h);
+  if (!link || !link.amp || link.amp.length < 2) return;
+  const padL = 34, padR = 10, padT = 12, padB = 20;
+  const pw = w - padL - padR, ph = h - padT - padB;
+  const amp = link.amp, base = link.base || [];
+  let maxV = 40;
+  amp.forEach(v => { if (v > maxV) maxV = v; });
+  base.forEach(v => { if (v > maxV) maxV = v; });
+  maxV = Math.ceil(maxV / 10) * 10;
+  const toX = i => padL + (i / (amp.length - 1)) * pw;
+  const toY = v => padT + ph - (Math.min(maxV, v) / maxV) * ph;
+  subCtx.strokeStyle = '#1b2746';
+  for (let i = 0; i <= 3; i++) {
+    const y = padT + (ph * i) / 3;
+    subCtx.beginPath(); subCtx.moveTo(padL, y); subCtx.lineTo(w - padR, y); subCtx.stroke();
+  }
+  if (base.length === amp.length) {
+    subCtx.strokeStyle = '#64748b';
+    subCtx.setLineDash([4, 4]);
+    subCtx.beginPath();
+    base.forEach((v, i) => i === 0 ? subCtx.moveTo(toX(i), toY(v)) : subCtx.lineTo(toX(i), toY(v)));
+    subCtx.stroke();
+    subCtx.setLineDash([]);
+  }
+  subCtx.strokeStyle = '#38bdf8';
+  subCtx.lineWidth = 2;
+  subCtx.beginPath();
+  amp.forEach((v, i) => i === 0 ? subCtx.moveTo(toX(i), toY(v)) : subCtx.lineTo(toX(i), toY(v)));
+  subCtx.stroke();
+}
+
+function drawFft(link) {
+  const { w, h } = prepCanvas(fftCv, fftCtx);
+  if (!w) return;
+  fftCtx.clearRect(0, 0, w, h);
+  const padL = 34, padR = 10, padT = 12, padB = 22;
+  const pw = w - padL - padR, ph = h - padT - padB;
+  const maxF = 6.5;
+  const fx = f => padL + (Math.min(maxF, f) / maxF) * pw;
+  fftCtx.fillStyle = 'rgba(168,85,247,0.14)';
+  fftCtx.fillRect(fx(0.15), padT, fx(0.55) - fx(0.15), ph);
+  fftCtx.fillStyle = 'rgba(239,68,68,0.12)';
+  fftCtx.fillRect(fx(0.75), padT, fx(2.5) - fx(0.75), ph);
+  fftCtx.fillStyle = 'rgba(245,158,11,0.12)';
+  fftCtx.fillRect(fx(2.6), padT, fx(6.5) - fx(2.6), ph);
+  fftCtx.fillStyle = '#8da2cc';
+  fftCtx.font = '10px system-ui';
+  for (let f = 0; f <= 6; f++) fftCtx.fillText(f + 'Hz', fx(f) - 8, h - 6);
+  if (!link || !link.spec_f || link.spec_f.length < 2) return;
+  let maxM = 1.5;
+  link.spec_m.forEach(m => { if (m > maxM) maxM = m; });
+  fftCtx.strokeStyle = '#22c55e';
+  fftCtx.lineWidth = 2;
+  fftCtx.beginPath();
+  link.spec_f.forEach((f, i) => {
+    const x = fx(f);
+    const y = padT + ph - (Math.min(maxM, link.spec_m[i]) / maxM) * ph;
+    i === 0 ? fftCtx.moveTo(x, y) : fftCtx.lineTo(x, y);
+  });
+  fftCtx.stroke();
+}
+
+function renderPanels() {
+  if (!state) return;
+  const g = state.global;
+  const c = state.counts || { people_moving: 0, people_still: 0, pets: 0, total: 0 };
+  const badge = document.getElementById('globalBadge');
+  badge.textContent = g.label;
+  badge.className = 'badge ' + g.class;
+
+  // Alert bar for RF Interference (microwave) or Smart Calibration
+  const ab = document.getElementById('alertBar');
+  if (state.rf_interference && state.rf_interference.active) {
+    ab.className = 'alert-bar rf';
+    ab.textContent = `⚠️ INTERFERENCIA RF 2.4 GHz DETECTADA (score ${(state.rf_interference.score * 100).toFixed(0)}%) — Posible microondas activo. Rastreo pausado para evitar fantasmas.`;
+  } else if (state.calibration && (state.calibration.state === 'waiting_quiet' || state.calibration.state === 'capturing')) {
+    ab.className = 'alert-bar cal';
+    ab.textContent = `⏳ Calibración inteligente: ${state.calibration.message}`;
+  } else {
+    ab.className = 'alert-bar';
+    ab.textContent = '';
+  }
+
+  document.getElementById('kpiMov').textContent = c.people_moving;
+  document.getElementById('kpiStill').textContent = c.people_still;
+  document.getElementById('kpiPets').textContent = c.pets;
+
+  const ml = state.ml || {};
+  document.getElementById('kpiMl').textContent = ml.trained
+    ? `${ml.prediction_text || '-'} (${Math.round((ml.confidence || 0) * 100)}%)`
+    : 'Sin entrenar';
+
+  const activeLinks = state.links.filter(l => l.active);
+  const brTxt = g.breath_rpm > 0 ? `${g.breath_rpm} rpm` : '-';
+  document.getElementById('kpiMesh').textContent = `${brTxt} / ${activeLinks.length} RF`;
+  document.getElementById('kpiBleUdp').textContent = `${state.ble.length} / ${state.udp_rx_total}`;
+  document.getElementById('scanInfo').textContent = `Puntos RF: ${(state.attenuation_points || []).length}`;
+
+  if (!roomInitDone) {
+    document.getElementById('inW').value = state.room.width_m;
+    document.getElementById('inH').value = state.room.height_m;
+    document.getElementById('rngThresh').value = state.settings.motion_threshold;
+    document.getElementById('lblThresh').textContent = state.settings.motion_threshold;
+    const ps = state.settings.pet_sensitivity || 1.0;
+    document.getElementById('rngPet').value = ps;
+    document.getElementById('lblPet').textContent = ps;
+    roomInitDone = true;
+  }
+
+  if (!selectedLinkKey && activeLinks.length) selectedLinkKey = activeLinks[0].key;
+  const curLink = state.links.find(l => l.key === selectedLinkKey) || activeLinks[0];
+  document.getElementById('selLinkLbl').textContent = curLink ? curLink.key : '-';
+
+  drawMap();
+  drawSubcarriers(curLink);
+  drawFft(curLink);
+
+  const nowMs = performance.now();
+  if (nowMs - lastDomRenderMs < 400) return;
+  lastDomRenderMs = nowMs;
+
+  const targets = state.targets || [];
+  const tHtml = targets.length ? targets.map(t => {
+    const st = KIND_STYLE[t.kind] || KIND_STYLE.PERSON_MOVING;
+    const extra = [t.zone, `(${t.x}m, ${t.y}m)`];
+    if (t.ble_name) extra.push(`BLE: ${t.ble_name}`);
+    if (t.breath_rpm > 0) extra.push(`${t.breath_rpm} rpm`);
+    return `<div class="target-row">
+      <div><span class="dot ${t.kind}"></span><b>#${t.id} ${st.label}</b></div>
+      <div class="muted">${extra.join(' · ')}</div>
+    </div>`;
+  }).join('') : '<div class="muted">Sin objetivos confirmados</div>';
+  if (tHtml !== lastTargetsHtml) { document.getElementById('targetsList').innerHTML = tHtml; lastTargetsHtml = tHtml; }
+
+  const nHtml = state.nodes.map(n => {
+    const dotCls = n.online ? (n.simulated ? 'sim' : 'on') : 'off';
+    const meta = n.online ? `${n.chip} · CH${n.channel || '-'}` : 'Offline';
+    return `<div class="node-row">
+      <div><span class="dot ${dotCls}"></span><b>N${n.id}</b> ${n.name} ${n.simulated ? '<span class="pill">SIM</span>' : ''}</div>
+      <div class="muted">${meta}</div>
+    </div>`;
+  }).join('');
+  if (nHtml !== lastNodesHtml) { document.getElementById('nodesList').innerHTML = nHtml; lastNodesHtml = nHtml; }
+
+  const lHtml = activeLinks.length ? activeLinks.map(l => `
+    <div class="link-row ${l.key === selectedLinkKey ? 'selected' : ''}" onclick="selectLink('${l.key}')">
+      <div><b>${l.key}</b> <span class="pill">${l.class}</span></div>
+      <div class="muted">Est=${l.static_shift} Din=${l.dynamic_delta} · ${l.rssi}dBm · ${l.fs_hz}Hz</div>
+    </div>
+  `).join('') : '<div class="muted">Esperando enlaces CSI activos...</div>';
+  if (lHtml !== lastLinksHtml) { document.getElementById('linksList').innerHTML = lHtml; lastLinksHtml = lHtml; }
+
+  const bHtml = state.ble.map(b => {
+    const rssis = Object.entries(b.rssi_by_node).map(([k, v]) => `N${k}:${v}`).join(' ');
+    const title = b.known ? `<b style="color:#86efac">${b.name}</b> <span class="pill">${b.kind}</span><br><span class="muted">${b.mac}</span>` : `<span>${b.mac}</span>`;
+    return `<tr>
+      <td>${title}</td>
+      <td>${b.vendor}</td>
+      <td class="muted">${rssis}</td>
+      <td>${b.dist_m != null ? b.dist_m + 'm' : '-'}</td>
+      <td><button onclick="tagBle('${b.mac}','${b.name || ''}','${b.kind || 'person'}')">${b.known ? 'Editar' : 'Etiquetar'}</button></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="5" class="muted">Sin dispositivos BLE aún...</td></tr>';
+  if (bHtml !== lastBleHtml) { document.getElementById('bleBody').innerHTML = bHtml; lastBleHtml = bHtml; }
+
+  // ML trainer panel
+  const labels = ml.labels || {};
+  const counts = ml.sample_counts || {};
+  const mHtml = Object.entries(labels).map(([key, name]) => {
+    const isRec = ml.recording === key;
+    const cnt = counts[key] || 0;
+    return `<div class="ml-btn ${isRec ? 'rec' : ''}">
+      <div><b>${name}</b><br><span class="muted">${cnt} muestras</span></div>
+      <button onclick="${isRec ? 'stopMlRec()' : `startMlRec('${key}')`}">${isRec ? `Parar (${ml.recording_remaining_s}s)` : 'Grabar 15s'}</button>
+    </div>`;
+  }).join('');
+  if (mHtml !== lastMlHtml) { document.getElementById('mlButtons').innerHTML = mHtml; lastMlHtml = mHtml; }
+
+  const mlSt = document.getElementById('mlStatus');
+  if (ml.recording) {
+    mlSt.textContent = `🔴 Grabando "${labels[ml.recording]}" (${ml.recording_remaining_s}s restantes, +${ml.recording_added} muestras)...`;
+  } else if (ml.trained) {
+    mlSt.textContent = `✅ Modelo entrenado (${ml.classes.length} clases · precisión CV: ${ml.accuracy != null ? Math.round(ml.accuracy * 100) + '%' : 'OK'})`;
+  } else {
+    mlSt.textContent = 'Graba 15 s de al menos 2 escenas y pulsa "Entrenar modelo ML"';
+  }
+  const probs = ml.probs || {};
+  document.getElementById('mlProbs').textContent = Object.keys(probs).length
+    ? 'Probabilidades en vivo: ' + Object.entries(probs).map(([k, v]) => `${labels[k] || k}: ${Math.round(v * 100)}%`).join(' · ')
+    : '';
+}
+
+window.selectLink = (k) => { selectedLinkKey = k; lastLinksHtml = ''; renderPanels(); };
+window.startMlRec = async (label) => {
+  await fetch('/api/ml/record', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ label, duration_s: 15 }) });
+};
+window.stopMlRec = async () => { await fetch('/api/ml/stop', { method: 'POST' }); };
+
+document.getElementById('btnMlTrain').onclick = async () => {
+  const r = await fetch('/api/ml/train', { method: 'POST' });
+  const d = await r.json();
+  alert(d.ok ? `¡Modelo entrenado con ${d.samples} muestras! Precisión estimada: ${d.accuracy != null ? Math.round(d.accuracy * 100) + '%' : 'OK'}` : (d.error || 'Error entrenando'));
+};
+document.getElementById('btnMlClear').onclick = async () => {
+  if (!confirm('¿Borrar todas las muestras y el modelo ML entrenado?')) return;
+  await fetch('/api/ml/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) });
+};
+
+window.tagBle = async (mac, oldName, oldKind) => {
+  const name = prompt(`Nombre para ${mac} (vacío para quitar):`, oldName);
+  if (name === null) return;
+  let kind = oldKind || 'person';
+  if (name.trim()) {
+    const isPet = confirm('¿Este dispositivo BLE es de una MASCOTA (collar/baliza)?\nAceptar = Mascota | Cancelar = Persona');
+    kind = isPet ? 'pet' : 'person';
+  }
+  await fetch('/api/ble/tag', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mac, name, kind }) });
+};
+
+function setMode(m) {
+  mode = m;
+  ['modeNodes', 'modeWalls', 'modeScan'].forEach(id => document.getElementById(id).classList.remove('active'));
+  document.getElementById(m === 'nodes' ? 'modeNodes' : (m === 'walls' ? 'modeWalls' : 'modeScan')).classList.add('active');
+  document.getElementById('mapHint').textContent =
+    m === 'nodes' ? 'Arrastra N0..N3 a su posición real en la vivienda' :
+    m === 'walls' ? 'Haz clic y arrastra sobre el mapa para dibujar paredes' :
+    'Haz clic donde estés con el ESP32-C3 Mini para medir atenuación de obstáculos/paredes';
+}
+document.getElementById('modeNodes').onclick = () => setMode('nodes');
+document.getElementById('modeWalls').onclick = () => setMode('walls');
+document.getElementById('modeScan').onclick = () => setMode('scan');
+['chkHeat', 'chkLinks', 'chkTraffic', 'chkAtten', 'chkBle'].forEach(id => {
+  document.getElementById(id).addEventListener('change', () => drawMap());
+});
+
+function canvasCoords(ev) {
+  const r = mapCv.getBoundingClientRect();
+  return [ev.clientX - r.left, ev.clientY - r.top];
+}
+
+mapCv.addEventListener('pointerdown', async (ev) => {
+  if (!state) return;
+  const r = mapCv.getBoundingClientRect();
+  const tf = getMapTransform(r.width, r.height);
+  const [px, py] = canvasCoords(ev);
+  const [xm, ym] = tf.toM(px, py);
+
+  if (mode === 'nodes') {
+    for (const n of state.nodes) {
+      const [nx, ny] = tf.toPx(n.x, n.y);
+      if (Math.hypot(px - nx, py - ny) < 22) {
+        dragNodeId = n.id; dragX = n.x; dragY = n.y;
+        try { mapCv.setPointerCapture(ev.pointerId); } catch (_) {}
+        return;
+      }
+    }
+  } else if (mode === 'walls') {
+    drawWallStart = [Number(xm.toFixed(2)), Number(ym.toFixed(2))];
+    drawWallCurr = drawWallStart;
+    try { mapCv.setPointerCapture(ev.pointerId); } catch (_) {}
+  } else if (mode === 'scan') {
+    await fetch('/api/attenuation/capture', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ x: xm, y: ym, scanner_node: 3 })
+    });
+  }
+});
+
+mapCv.addEventListener('pointermove', (ev) => {
+  if (!state) return;
+  const r = mapCv.getBoundingClientRect();
+  const tf = getMapTransform(r.width, r.height);
+  const [px, py] = canvasCoords(ev);
+  const [xm, ym] = tf.toM(px, py);
+  if (dragNodeId !== null) {
+    dragX = Number(xm.toFixed(2)); dragY = Number(ym.toFixed(2));
+    const n = state.nodes.find(x => x.id === dragNodeId);
+    if (n) { n.x = dragX; n.y = dragY; drawMap(); }
+  } else if (drawWallStart) {
+    drawWallCurr = [Number(xm.toFixed(2)), Number(ym.toFixed(2))]; drawMap();
+  }
+});
+
+mapCv.addEventListener('pointerup', async (ev) => {
+  if (!state) return;
+  try { mapCv.releasePointerCapture(ev.pointerId); } catch (_) {}
+  if (dragNodeId !== null) {
+    const id = dragNodeId, fx = dragX, fy = dragY;
+    dragNodeId = null;
+    pinnedNodes[id] = { x: fx, y: fy, until: performance.now() + 2000 };
+    const n = state.nodes.find(x => x.id === id);
+    if (n) { n.x = fx; n.y = fy; drawMap(); }
+    const payload = { nodes: {} };
+    payload.nodes[String(id)] = { x: fx, y: fy };
+    await fetch('/api/floorplan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  } else if (drawWallStart && drawWallCurr) {
+    if (Math.hypot(drawWallCurr[0] - drawWallStart[0], drawWallCurr[1] - drawWallStart[1]) > 0.25) {
+      const walls = [...state.walls, { x1: drawWallStart[0], y1: drawWallStart[1], x2: drawWallCurr[0], y2: drawWallCurr[1], material: 'interior' }];
+      await fetch('/api/floorplan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ walls }) });
+    }
+    drawWallStart = drawWallCurr = null;
+  }
+});
+
+document.getElementById('btnUndoWall').onclick = async () => {
+  if (!state || !state.walls.length) return;
+  await fetch('/api/floorplan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ walls: state.walls.slice(0, -1) }) });
+};
+document.getElementById('btnClearScan').onclick = () => fetch('/api/attenuation/clear', { method: 'POST' });
+document.getElementById('btnClearTraffic').onclick = () => fetch('/api/traffic/clear', { method: 'POST' });
+document.getElementById('btnSaveRoom').onclick = async () => {
+  const width_m = Number(document.getElementById('inW').value);
+  const height_m = Number(document.getElementById('inH').value);
+  if (width_m >= 3 && height_m >= 3) {
+    await fetch('/api/floorplan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ room: { width_m, height_m } }) });
+  }
+};
+document.getElementById('btnRecal').onclick = () => fetch('/api/recalibrate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ smart_wait: true }) });
+document.getElementById('btnAutoLayout').onclick = async () => {
+  const r = await fetch('/api/nodes/auto-layout', { method: 'POST' });
+  const d = await r.json();
+  if (d.ok) {
+    const summary = Object.entries(d.distances_m || {}).map(([k, v]) => `${k}≈${v}m`).join(' · ');
+    document.getElementById('mapHint').textContent = 'Auto-ubicado por RSSI: ' + summary;
+  } else {
+    alert(d.reason || 'Aún no hay enlaces suficientes.');
+  }
+};
+
+function saveSettings() {
+  fetch('/api/floorplan', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      settings: {
+        motion_threshold: Number(document.getElementById('rngThresh').value),
+        pet_sensitivity: Number(document.getElementById('rngPet').value),
+      }
+    })
+  });
+}
+document.getElementById('rngThresh').oninput = e => { document.getElementById('lblThresh').textContent = e.target.value; };
+document.getElementById('rngThresh').onchange = saveSettings;
+document.getElementById('rngPet').oninput = e => { document.getElementById('lblPet').textContent = e.target.value; };
+document.getElementById('rngPet').onchange = saveSettings;
+
+document.getElementById('selSim').onchange = async (e) => {
+  const v = e.target.value;
+  await fetch('/api/sim', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: v !== 'off', mode: v === 'off' ? 'multi' : v }) });
+};
+
+function connectWs() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.onmessage = (ev) => {
+    const incoming = JSON.parse(ev.data);
+    const now = performance.now();
+    (incoming.nodes || []).forEach(n => {
+      if (dragNodeId === n.id) {
+        n.x = dragX; n.y = dragY;
+      } else if (pinnedNodes[n.id]) {
+        if (now < pinnedNodes[n.id].until) { n.x = pinnedNodes[n.id].x; n.y = pinnedNodes[n.id].y; }
+        else delete pinnedNodes[n.id];
+      }
+    });
+    state = incoming;
+    renderPanels();
+  };
+  ws.onclose = () => setTimeout(connectWs, 1500);
+}
+connectWs();
+</script>
+</body>
+</html>

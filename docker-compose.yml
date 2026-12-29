@@ -1,0 +1,21 @@
+services:
+  esp32-csi:
+    container_name: esp32-csi
+    build: ./server
+    restart: unless-stopped
+    ports:
+      - "8095:8095"
+      - "5555:5555/udp"
+    environment:
+      - TZ=Europe/Madrid
+      - UDP_PORT=5555
+      - HTTP_PORT=8095
+      - DATA_DIR=/app/data
+      # Opcional: activa MQTT para publicar presencia/respiración/BLE a Home Assistant
+      - MQTT_HOST=
+      - MQTT_PORT=1883
+      - MQTT_USER=
+      - MQTT_PASS=
+      - MQTT_TOPIC_PREFIX=esp32_csi_mesh
+    volumes:
+      - ./server/data:/app/data

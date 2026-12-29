@@ -1,0 +1,14 @@
+# Firmware secrets & build artifacts
+firmware/include/secrets.h
+firmware/.pio/
+firmware/.pio_cache/
+
+# Original extracted flash backup (local only)
+backup_original/
+
+# Server runtime data & Python caches
+server/data/
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
