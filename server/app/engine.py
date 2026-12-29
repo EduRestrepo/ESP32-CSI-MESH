@@ -166,14 +166,14 @@ class TrackedTarget:
         self.p_pos += 0.25 * dt
         self.p_vel += 0.50 * dt
 
-    def update(self, mx: float, my: float, now: float, rw: float, rh: float) -> None:
+    def update(self, mx: float, my: float, now: float, rw: float, rh: float, still_req_hits: int = 4) -> None:
         dt = max(0.05, min(0.5, now - self.last_seen)) if self.last_seen > 0 else 0.1
-        r_meas = 0.35
+        r_meas = 0.25
         k_pos = self.p_pos / (self.p_pos + r_meas)
         innov_x = mx - self.x
         innov_y = my - self.y
-        # Clamp single-step jump to physical displacement limit (~2.6 m/s)
-        max_step = max(0.45, 2.6 * dt)
+        # Allow responsive handover across sparse node corridors (up to ~3.2 m/s, 0.75 m per 10 Hz step)
+        max_step = max(0.75, 3.2 * dt)
         step_d = math.hypot(innov_x, innov_y)
         if step_d > max_step:
             innov_x *= max_step / step_d
@@ -181,13 +181,13 @@ class TrackedTarget:
 
         new_x = max(0.2, min(rw - 0.2, self.x + k_pos * innov_x))
         new_y = max(0.2, min(rh - 0.2, self.y + k_pos * innov_y))
-        self.vx = 0.55 * self.vx + 0.45 * ((new_x - self.x) / dt)
-        self.vy = 0.55 * self.vy + 0.45 * ((new_y - self.y) / dt)
+        self.vx = 0.50 * self.vx + 0.50 * ((new_x - self.x) / dt)
+        self.vy = 0.50 * self.vy + 0.50 * ((new_y - self.y) / dt)
         self.x = round(new_x, 2)
         self.y = round(new_y, 2)
-        self.p_pos = max(0.08, (1.0 - k_pos) * self.p_pos)
+        self.p_pos = max(0.22, (1.0 - k_pos) * self.p_pos)
         self.hits += 1
-        req_hits = 2 if self.kind == "PET" else 3
+        req_hits = 2 if self.kind == "PET" else (3 if self.kind == "PERSON_MOVING" else still_req_hits)
         if self.hits >= req_hits:
             self.confirmed = True
         self.last_seen = now
@@ -1050,30 +1050,60 @@ class CsiMeshEngine:
                 if not any(math.hypot(dev.est_x - dx, dev.est_y - dy) < 1.8 for dx, dy, _, _, _ in detections):
                     detections.append((dev.est_x, dev.est_y, ble_kind, 0.55, 0.0))
 
-        # 7) Associate detections to Kalman tracks
+        # 7) Two-pass Track Association (prevents spawning a clone when walking across a 3.6m node corridor!)
         used_tracks = set()
-        for px, py, kind, conf, rpm in detections:
+        matched_det_indices = set()
+        has_moving_det = any(k == "PERSON_MOVING" for _, _, k, _, _ in detections)
+        still_req_hits = 12 if has_moving_det else 4  # Suppress 0.5-0.8s static walking-wake behind a mover
+
+        # Pass 1: Tight spatial match (< 2.4 m)
+        for idx, (px, py, kind, conf, rpm) in enumerate(detections):
             best_tid = None
-            best_d = 2.1
+            best_d = 2.4
             for tid, tr in self.tracks.items():
                 if tid in used_tracks:
+                    continue
+                if (tr.kind == "PET") != (kind == "PET"):
+                    continue
+                d = math.hypot(px - tr.x, py - tr.y)
+                if d < best_d:
+                    best_d = d
+                    best_tid = tid
+            if best_tid is not None:
+                tr = self.tracks[best_tid]
+                tr.kind = kind
+                tr.update(px, py, now, rw, rh, still_req_hits=still_req_hits)
+                tr.confidence = round(conf, 2)
+                tr.zone = self._lookup_zone(tr.x, tr.y)
+                tr.breath_rpm = rpm if rpm > 0 else tr.breath_rpm
+                tr.ble_name = self._match_known_ble(tr.x, tr.y)
+                used_tracks.add(best_tid)
+                matched_det_indices.add(idx)
+
+        # Pass 2: Corridor handover (< 4.4 m) for any still-unmatched detection & track (e.g. N2 <-> N3!)
+        for idx, (px, py, kind, conf, rpm) in enumerate(detections):
+            if idx in matched_det_indices:
+                continue
+            best_tid = None
+            best_d = 4.4 if kind != "PET" else 2.6
+            for tid, tr in self.tracks.items():
+                if tid in used_tracks:
+                    continue
+                if (tr.kind == "PET") != (kind == "PET"):
                     continue
                 d = math.hypot(px - tr.x, py - tr.y)
                 if d < best_d:
                     best_d = d
                     best_tid = tid
 
-            ble_name = self._match_known_ble(px, py)
-            zone = self._lookup_zone(px, py)
-
             if best_tid is not None:
                 tr = self.tracks[best_tid]
-                tr.update(px, py, now, rw, rh)
                 tr.kind = kind
+                tr.update(px, py, now, rw, rh, still_req_hits=still_req_hits)
                 tr.confidence = round(conf, 2)
-                tr.zone = zone
+                tr.zone = self._lookup_zone(tr.x, tr.y)
                 tr.breath_rpm = rpm if rpm > 0 else tr.breath_rpm
-                tr.ble_name = ble_name
+                tr.ble_name = self._match_known_ble(tr.x, tr.y)
                 used_tracks.add(best_tid)
             else:
                 tid = self._next_track_id
@@ -1084,9 +1114,9 @@ class CsiMeshEngine:
                     y=round(py, 2),
                     kind=kind,
                     confidence=round(conf, 2),
-                    zone=zone,
+                    zone=self._lookup_zone(px, py),
                     breath_rpm=rpm,
-                    ble_name=ble_name,
+                    ble_name=self._match_known_ble(px, py),
                     hits=1,
                     confirmed=False,
                     last_seen=now,
@@ -1096,10 +1126,17 @@ class CsiMeshEngine:
                 self.tracks[tid] = tr
                 used_tracks.add(tid)
 
-        # Expire tracks: unconfirmed vanish fast (0.6s), confirmed coast smoothly for 2.2s
+        # Smart track expiry: if excess stale tracks outnumber current detections, drop them fast (0.45s)
+        # so an old track at N2 never ghosts alongside the new track at N3!
+        excess_tracks = len(self.tracks) > len(detections)
         for tid in list(self.tracks.keys()):
             tr = self.tracks[tid]
-            ttl = 2.2 if tr.confirmed else 0.6
+            if not tr.confirmed:
+                ttl = 0.45
+            elif excess_tracks and tid not in used_tracks:
+                ttl = 0.45
+            else:
+                ttl = 1.4
             if now - tr.last_seen > ttl:
                 del self.tracks[tid]
 
