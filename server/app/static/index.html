@@ -462,11 +462,10 @@ function drawMap() {
 
   const pulse = (Math.sin(performance.now() / 260) + 1) * 0.5;
   (state.targets || []).forEach(t => {
-    // In "Solo movimiento" mode, hide static/resting targets so ONLY clearly moving targets appear on radar
-    if (motionOnly && t.kind !== 'PERSON_MOVING') return;
     const st = KIND_STYLE[t.kind] || KIND_STYLE.PERSON_MOVING;
     const isMoving = (t.kind === 'PERSON_MOVING');
-    if (t.trail && t.trail.length > 1) {
+    const isStill = (t.kind === 'PERSON_STILL');
+    if (t.trail && t.trail.length > 1 && (!motionOnly || isMoving)) {
       mapCtx.strokeStyle = st.halo;
       mapCtx.lineWidth = isMoving ? 2.6 : 1.8;
       mapCtx.beginPath();
@@ -482,16 +481,21 @@ function drawMap() {
       mapCtx.strokeStyle = `rgba(239,68,68,${(0.75 - pulse * 0.55).toFixed(2)})`;
       mapCtx.lineWidth = 2;
       mapCtx.beginPath(); mapCtx.arc(tx, ty, 14 + pulse * 14, 0, Math.PI * 2); mapCtx.stroke();
+    } else if (isStill) {
+      // Clean solid ring when someone stops in front of a node (clearly visible without heatmap clutter)
+      mapCtx.strokeStyle = 'rgba(192,132,252,0.85)';
+      mapCtx.lineWidth = 2;
+      mapCtx.beginPath(); mapCtx.arc(tx, ty, 12, 0, Math.PI * 2); mapCtx.stroke();
     }
     mapCtx.fillStyle = st.halo;
-    mapCtx.beginPath(); mapCtx.arc(tx, ty, t.kind === 'PET' ? 14 : 19, 0, Math.PI * 2); mapCtx.fill();
+    mapCtx.beginPath(); mapCtx.arc(tx, ty, t.kind === 'PET' ? 14 : (isStill ? 16 : 19), 0, Math.PI * 2); mapCtx.fill();
     mapCtx.fillStyle = st.color;
     mapCtx.beginPath(); mapCtx.arc(tx, ty, t.kind === 'PET' ? 5.5 : 7, 0, Math.PI * 2); mapCtx.fill();
 
     const tag = `#${t.id} ${t.ble_name ? t.ble_name : st.label}` + (t.breath_rpm > 0 ? ` (${t.breath_rpm}rpm)` : '');
     mapCtx.fillStyle = '#fff';
     mapCtx.font = 'bold 11px system-ui';
-    mapCtx.fillText(tag, tx + 10, ty - 7);
+    mapCtx.fillText(tag, tx + 11, ty - 7);
   });
 
   if (document.getElementById('chkBle').checked) {
