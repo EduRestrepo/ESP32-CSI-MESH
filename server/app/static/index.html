@@ -123,7 +123,7 @@
         <button id="btnClearTraffic" class="danger">Clear 24h</button>
       </div>
       <div class="toolbar">
-        <label><input type="checkbox" id="chkMotionOnly" checked> Motion Only</label>
+        <label><input type="checkbox" id="chkMotionOnly"> Motion Only</label>
         <label><input type="checkbox" id="chkHeat" checked> RTI Heatmap</label>
         <label><input type="checkbox" id="chkLinks" checked> Fresnel Links</label>
         <label><input type="checkbox" id="chkTraffic"> 24h Traffic</label>
@@ -131,7 +131,7 @@
         <label><input type="checkbox" id="chkBle" checked> BLE 2D</label>
         <span style="display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:8px;border:1px solid var(--border);background:var(--panel2);color:var(--text)">
           Visual Sensitivity: <b id="lblHeatSens">Medium</b>
-          <input type="range" id="rngHeatSens" min="0.15" max="0.72" step="0.03" value="0.42" style="width:74px;padding:0">
+          <input type="range" id="rngHeatSens" min="0.15" max="0.78" step="0.03" value="0.57" style="width:74px;padding:0">
         </span>
       </div>
       <canvas id="mapCanvas"></canvas>
@@ -400,8 +400,8 @@ function drawMap() {
 
   // Capa Heatmap RTI en vivo (suavizado GPU + filtro de sensibilidad visual)
   const motionOnly = document.getElementById('chkMotionOnly').checked;
-  const heatSens = Number(document.getElementById('rngHeatSens').value || 0.42);
-  const heatCut = Math.max(0.12, Math.min(0.76, 0.84 - heatSens));
+  const heatSens = Number(document.getElementById('rngHeatSens').value || 0.57);
+  const heatCut = Math.max(0.08, Math.min(0.70, 0.82 - heatSens));
   if (document.getElementById('chkHeat').checked) {
     const hm = motionOnly ? (state.motion_heatmap || state.heatmap) : state.heatmap;
     if (hm) drawSmoothGrid(hm, x0, y0, x1 - x0, y1 - y0, heatCut, motionOnly);
@@ -821,7 +821,7 @@ const rngHeatSens = document.getElementById('rngHeatSens');
 const lblHeatSens = document.getElementById('lblHeatSens');
 function updateHeatSensLabel() {
   const v = Number(rngHeatSens.value);
-  lblHeatSens.textContent = v <= 0.30 ? 'Low' : (v <= 0.54 ? 'Medium' : 'High');
+  lblHeatSens.textContent = v <= 0.36 ? 'Low' : (v <= 0.60 ? 'Medium' : 'High');
 }
 rngHeatSens.addEventListener('input', () => { updateHeatSensLabel(); drawMap(); });
 updateHeatSensLabel();
