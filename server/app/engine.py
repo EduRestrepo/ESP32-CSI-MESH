@@ -223,6 +223,7 @@ class CsiMeshEngine:
 
         # Multi-layer 2D RTI heatmaps & per-edge smoothed energies for CLEAN deconvolution
         self.heatmap = np.zeros((GRID_H, GRID_W), dtype=np.float32)
+        self.motion_heatmap = np.zeros((GRID_H, GRID_W), dtype=np.float32)
         self.motion_map = np.zeros((GRID_H, GRID_W), dtype=np.float32)
         self.still_map = np.zeros((GRID_H, GRID_W), dtype=np.float32)
         self.pet_map = np.zeros((GRID_H, GRID_W), dtype=np.float32)
@@ -965,11 +966,19 @@ class CsiMeshEngine:
         self.still_map = 0.55 * self.still_map + 0.45 * s_net
         self.pet_map = 0.25 * self.pet_map + 0.75 * p_net
 
-        # Unified human presence field (prevents 1 physical body from double-counting as moving + still!)
+        # Unified human presence field & sharp high-contrast heatmaps (suppress low background haze)
         human_map = np.maximum(self.motion_map, self.still_map) + 0.20 * np.minimum(self.motion_map, self.still_map)
         vis_field = np.maximum(human_map, self.pet_map)
-        peak_vis = max(0.85, float(np.max(vis_field)))
-        self.heatmap = 0.40 * self.heatmap + 0.60 * np.clip(vis_field / peak_vis, 0.0, 1.0)
+        vis_clean = np.maximum(0.0, vis_field - 0.20)
+        peak_vis = max(0.85, float(np.max(vis_clean)))
+        vis_sharp = np.power(np.clip(vis_clean / peak_vis, 0.0, 1.0), 1.5)
+        self.heatmap = 0.40 * self.heatmap + 0.60 * vis_sharp
+
+        # Strict motion-only heatmap: lights up ONLY where clear movement is happening
+        m_clean = np.maximum(0.0, self.motion_map - 0.26)
+        peak_m = max(1.05, float(np.max(m_clean)))
+        m_sharp = np.power(np.clip(m_clean / peak_m, 0.0, 1.0), 1.7)
+        self.motion_heatmap = 0.35 * self.motion_heatmap + 0.65 * m_sharp
 
         # 5) Predict existing Kalman tracks forward
         for tr in self.tracks.values():
@@ -1604,6 +1613,7 @@ class CsiMeshEngine:
                 "history": list(self.motion_history),
             },
             "heatmap": np.round(self.heatmap, 2).tolist(),
+            "motion_heatmap": np.round(self.motion_heatmap, 2).tolist(),
             "traffic_24h": traffic_norm,
             "attenuation_points": self.store.get("attenuation_points", []),
             "attenuation_grid": self.build_attenuation_grid(),

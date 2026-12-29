@@ -129,11 +129,16 @@
         <button id="btnClearTraffic" class="danger">Limpiar 24h</button>
       </div>
       <div class="toolbar">
+        <label><input type="checkbox" id="chkMotionOnly" checked> Solo movimiento</label>
         <label><input type="checkbox" id="chkHeat" checked> Heatmap RTI</label>
         <label><input type="checkbox" id="chkLinks" checked> Enlaces Fresnel</label>
         <label><input type="checkbox" id="chkTraffic"> Tránsito 24h</label>
         <label><input type="checkbox" id="chkAtten" checked> Obstáculos RF</label>
         <label><input type="checkbox" id="chkBle" checked> BLE 2D</label>
+        <span style="display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:8px;border:1px solid var(--border);background:var(--panel2);color:var(--text)">
+          Sensibilidad visual: <b id="lblHeatSens">Media</b>
+          <input type="range" id="rngHeatSens" min="0.15" max="0.72" step="0.03" value="0.42" style="width:74px;padding:0">
+        </span>
       </div>
       <canvas id="mapCanvas"></canvas>
       <div class="legend">
@@ -235,6 +240,8 @@ let lastBleHtml = '', lastNodesHtml = '', lastLinksHtml = '', lastTargetsHtml = 
 
 const mapCv = document.getElementById('mapCanvas');
 const mapCtx = mapCv.getContext('2d');
+const heatOffCv = document.createElement('canvas');
+const heatOffCtx = heatOffCv.getContext('2d');
 const subCv = document.getElementById('subCanvas');
 const subCtx = subCv.getContext('2d');
 const fftCv = document.getElementById('fftCanvas');
@@ -275,12 +282,54 @@ function getMapTransform(w, h) {
   };
 }
 
-function heatColor(v) {
-  if (v < 0.08) return 'rgba(0,0,0,0)';
-  const a = Math.min(0.68, v * 0.72);
-  if (v < 0.4) return `rgba(56,189,248,${a.toFixed(2)})`;
-  if (v < 0.7) return `rgba(245,158,11,${a.toFixed(2)})`;
-  return `rgba(239,68,68,${a.toFixed(2)})`;
+function drawSmoothGrid(grid, x0, y0, w, h, cut, motionOnly) {
+  if (!grid || !grid.length || !grid[0].length) return;
+  const gh = grid.length, gw = grid[0].length;
+  if (heatOffCv.width !== gw || heatOffCv.height !== gh) {
+    heatOffCv.width = gw;
+    heatOffCv.height = gh;
+  }
+  const img = heatOffCtx.createImageData(gw, gh);
+  const data = img.data;
+  const denom = Math.max(0.05, 1.0 - cut);
+  for (let r = 0; r < gh; r++) {
+    const row = grid[r];
+    for (let c = 0; c < gw; c++) {
+      const raw = row[c];
+      if (raw < cut) continue;
+      const t = Math.min(1.0, (raw - cut) / denom);
+      const tSharp = Math.pow(t, 1.25);
+      let rr, gg, bb, aa;
+      if (motionOnly) {
+        // Crisp radar glow: warm amber -> fiery red ONLY for clear movement
+        rr = 245;
+        gg = Math.round(158 * (1 - tSharp) + 52 * tSharp);
+        bb = Math.round(11 * (1 - tSharp) + 58 * tSharp);
+        aa = Math.round(Math.min(205, 45 + tSharp * 165));
+      } else {
+        if (tSharp < 0.45) {
+          const u = tSharp / 0.45;
+          rr = Math.round(56 + (245 - 56) * u);
+          gg = Math.round(189 + (158 - 189) * u);
+          bb = Math.round(248 + (11 - 248) * u);
+        } else {
+          const u = (tSharp - 0.45) / 0.55;
+          rr = Math.round(245 + (239 - 245) * u);
+          gg = Math.round(158 + (68 - 158) * u);
+          bb = Math.round(11 + (68 - 11) * u);
+        }
+        aa = Math.round(Math.min(185, 35 + tSharp * 150));
+      }
+      const idx = (r * gw + c) * 4;
+      data[idx] = rr; data[idx + 1] = gg; data[idx + 2] = bb; data[idx + 3] = aa;
+    }
+  }
+  heatOffCtx.putImageData(img, 0, 0);
+  mapCtx.save();
+  mapCtx.imageSmoothingEnabled = true;
+  mapCtx.imageSmoothingQuality = 'high';
+  mapCtx.drawImage(heatOffCv, x0, y0, w, h);
+  mapCtx.restore();
 }
 
 function drawMap() {
@@ -354,20 +403,13 @@ function drawMap() {
     }
   }
 
-  // Capa Heatmap RTI en vivo
-  if (document.getElementById('chkHeat').checked && state.heatmap) {
-    const hm = state.heatmap;
-    const gh = hm.length, gw = hm[0].length;
-    const cw = (x1 - x0) / gw, ch = (y1 - y0) / gh;
-    for (let r = 0; r < gh; r++) {
-      for (let c = 0; c < gw; c++) {
-        const v = hm[r][c];
-        if (v >= 0.08) {
-          mapCtx.fillStyle = heatColor(v);
-          mapCtx.fillRect(x0 + c * cw, y0 + r * ch, cw + 0.6, ch + 0.6);
-        }
-      }
-    }
+  // Capa Heatmap RTI en vivo (suavizado GPU + filtro de sensibilidad visual)
+  const motionOnly = document.getElementById('chkMotionOnly').checked;
+  const heatSens = Number(document.getElementById('rngHeatSens').value || 0.42);
+  const heatCut = Math.max(0.12, Math.min(0.76, 0.84 - heatSens));
+  if (document.getElementById('chkHeat').checked) {
+    const hm = motionOnly ? (state.motion_heatmap || state.heatmap) : state.heatmap;
+    if (hm) drawSmoothGrid(hm, x0, y0, x1 - x0, y1 - y0, heatCut, motionOnly);
   }
 
   mapCtx.strokeStyle = '#cbd5e1';
@@ -395,18 +437,22 @@ function drawMap() {
       if (!a || !b) return;
       const [ax, ay] = tf.toPx(a.x, a.y);
       const [bx, by] = tf.toPx(b.x, b.y);
-      const st = KIND_STYLE[l.class];
-      mapCtx.strokeStyle = st ? st.color : 'rgba(56,189,248,0.38)';
-      mapCtx.lineWidth = (l.key === selectedLinkKey) ? 3.5 : (st ? 2.4 : 1.3);
+      const isStrongMov = (l.class === 'PERSON_MOVING' || l.class === 'PET');
+      const st = (!motionOnly || isStrongMov) ? KIND_STYLE[l.class] : null;
+      mapCtx.strokeStyle = st ? st.color : 'rgba(56,189,248,0.16)';
+      mapCtx.lineWidth = (l.key === selectedLinkKey) ? 3.2 : (st ? 2.6 : 1.0);
       mapCtx.beginPath(); mapCtx.moveTo(ax, ay); mapCtx.lineTo(bx, by); mapCtx.stroke();
     });
   }
 
+  const pulse = (Math.sin(performance.now() / 260) + 1) * 0.5;
   (state.targets || []).forEach(t => {
     const st = KIND_STYLE[t.kind] || KIND_STYLE.PERSON_MOVING;
-    if (t.trail && t.trail.length > 1) {
+    const isMoving = (t.kind === 'PERSON_MOVING');
+    const isSubtleStill = motionOnly && (t.kind === 'PERSON_STILL');
+    if (t.trail && t.trail.length > 1 && !isSubtleStill) {
       mapCtx.strokeStyle = st.halo;
-      mapCtx.lineWidth = 2.2;
+      mapCtx.lineWidth = isMoving ? 2.6 : 1.8;
       mapCtx.beginPath();
       t.trail.forEach((pt, idx) => {
         const [px, py] = tf.toPx(pt.x, pt.y);
@@ -415,14 +461,20 @@ function drawMap() {
       mapCtx.stroke();
     }
     const [tx, ty] = tf.toPx(t.x, t.y);
-    mapCtx.fillStyle = st.halo;
-    mapCtx.beginPath(); mapCtx.arc(tx, ty, t.kind === 'PET' ? 14 : 19, 0, Math.PI * 2); mapCtx.fill();
-    mapCtx.fillStyle = st.color;
-    mapCtx.beginPath(); mapCtx.arc(tx, ty, t.kind === 'PET' ? 5.5 : 7, 0, Math.PI * 2); mapCtx.fill();
+    if (isMoving) {
+      // Crisp animated radar ping ring ONLY on clearly moving targets
+      mapCtx.strokeStyle = `rgba(239,68,68,${(0.75 - pulse * 0.55).toFixed(2)})`;
+      mapCtx.lineWidth = 2;
+      mapCtx.beginPath(); mapCtx.arc(tx, ty, 14 + pulse * 14, 0, Math.PI * 2); mapCtx.stroke();
+    }
+    mapCtx.fillStyle = isSubtleStill ? 'rgba(168,85,247,0.14)' : st.halo;
+    mapCtx.beginPath(); mapCtx.arc(tx, ty, isSubtleStill ? 12 : (t.kind === 'PET' ? 14 : 19), 0, Math.PI * 2); mapCtx.fill();
+    mapCtx.fillStyle = isSubtleStill ? 'rgba(192,132,252,0.75)' : st.color;
+    mapCtx.beginPath(); mapCtx.arc(tx, ty, isSubtleStill ? 5 : (t.kind === 'PET' ? 5.5 : 7), 0, Math.PI * 2); mapCtx.fill();
 
     const tag = `#${t.id} ${t.ble_name ? t.ble_name : st.label}` + (t.breath_rpm > 0 ? ` (${t.breath_rpm}rpm)` : '');
-    mapCtx.fillStyle = '#fff';
-    mapCtx.font = 'bold 11px system-ui';
+    mapCtx.fillStyle = isSubtleStill ? '#cbd5e1' : '#fff';
+    mapCtx.font = isSubtleStill ? '10px system-ui' : 'bold 11px system-ui';
     mapCtx.fillText(tag, tx + 10, ty - 7);
   });
 
@@ -695,9 +747,17 @@ function setMode(m) {
 document.getElementById('modeNodes').onclick = () => setMode('nodes');
 document.getElementById('modeWalls').onclick = () => setMode('walls');
 document.getElementById('modeScan').onclick = () => setMode('scan');
-['chkHeat', 'chkLinks', 'chkTraffic', 'chkAtten', 'chkBle'].forEach(id => {
+['chkMotionOnly', 'chkHeat', 'chkLinks', 'chkTraffic', 'chkAtten', 'chkBle'].forEach(id => {
   document.getElementById(id).addEventListener('change', () => drawMap());
 });
+const rngHeatSens = document.getElementById('rngHeatSens');
+const lblHeatSens = document.getElementById('lblHeatSens');
+function updateHeatSensLabel() {
+  const v = Number(rngHeatSens.value);
+  lblHeatSens.textContent = v <= 0.30 ? 'Baja' : (v <= 0.54 ? 'Media' : 'Alta');
+}
+rngHeatSens.addEventListener('input', () => { updateHeatSensLabel(); drawMap(); });
+updateHeatSensLabel();
 
 function canvasCoords(ev) {
   const r = mapCv.getBoundingClientRect();
