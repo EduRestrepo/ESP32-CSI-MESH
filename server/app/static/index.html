@@ -432,25 +432,41 @@ function drawMap() {
   const nodeMap = {};
   state.nodes.forEach(n => nodeMap[n.id] = n);
   if (document.getElementById('chkLinks').checked) {
+    // Group active directed links into undirected pairs so a single noisy C3 packet (e.g. 3->1)
+    // cannot flash a red line across the room unless the pair actually agrees!
+    const edgePairs = {};
     state.links.filter(l => l.active).forEach(l => {
-      const a = nodeMap[l.tx], b = nodeMap[l.rx];
+      const k = Math.min(l.tx, l.rx) + '-' + Math.max(l.tx, l.rx);
+      (edgePairs[k] = edgePairs[k] || []).push(l);
+    });
+    const curThresh = Number(state.settings && state.settings.motion_threshold ? state.settings.motion_threshold : 2.2);
+    Object.values(edgePairs).forEach(grp => {
+      const l0 = grp[0];
+      const a = nodeMap[l0.tx], b = nodeMap[l0.rx];
       if (!a || !b) return;
       const [ax, ay] = tf.toPx(a.x, a.y);
       const [bx, by] = tf.toPx(b.x, b.y);
-      const isStrongMov = (l.class === 'PERSON_MOVING' || l.class === 'PET');
-      const st = (!motionOnly || isStrongMov) ? KIND_STYLE[l.class] : null;
-      mapCtx.strokeStyle = st ? st.color : 'rgba(56,189,248,0.16)';
-      mapCtx.lineWidth = (l.key === selectedLinkKey) ? 3.2 : (st ? 2.6 : 1.0);
+      const allMov = grp.every(x => x.class === 'PERSON_MOVING' || x.dynamic_delta >= curThresh * 0.85);
+      const anyMov = grp.some(x => x.class === 'PERSON_MOVING');
+      const strongPairMov = (grp.length === 1) ? (anyMov && l0.dynamic_delta >= curThresh * 1.15) : (anyMov && allMov);
+      const anyPet = grp.some(x => x.class === 'PET');
+      const anyStill = grp.some(x => x.class === 'PERSON_STILL');
+      const pairCls = strongPairMov ? 'PERSON_MOVING' : (anyPet ? 'PET' : (anyStill ? 'PERSON_STILL' : 'EMPTY'));
+      const isSelected = grp.some(x => x.key === selectedLinkKey);
+      const showColor = !motionOnly ? KIND_STYLE[pairCls] : (pairCls === 'PERSON_MOVING' ? KIND_STYLE.PERSON_MOVING : null);
+      mapCtx.strokeStyle = showColor ? showColor.color : 'rgba(56,189,248,0.14)';
+      mapCtx.lineWidth = isSelected ? 3.2 : (showColor ? 2.6 : 1.0);
       mapCtx.beginPath(); mapCtx.moveTo(ax, ay); mapCtx.lineTo(bx, by); mapCtx.stroke();
     });
   }
 
   const pulse = (Math.sin(performance.now() / 260) + 1) * 0.5;
   (state.targets || []).forEach(t => {
+    // In "Solo movimiento" mode, hide static/resting targets so ONLY clearly moving targets appear on radar
+    if (motionOnly && t.kind !== 'PERSON_MOVING') return;
     const st = KIND_STYLE[t.kind] || KIND_STYLE.PERSON_MOVING;
     const isMoving = (t.kind === 'PERSON_MOVING');
-    const isSubtleStill = motionOnly && (t.kind === 'PERSON_STILL');
-    if (t.trail && t.trail.length > 1 && !isSubtleStill) {
+    if (t.trail && t.trail.length > 1) {
       mapCtx.strokeStyle = st.halo;
       mapCtx.lineWidth = isMoving ? 2.6 : 1.8;
       mapCtx.beginPath();
@@ -467,20 +483,22 @@ function drawMap() {
       mapCtx.lineWidth = 2;
       mapCtx.beginPath(); mapCtx.arc(tx, ty, 14 + pulse * 14, 0, Math.PI * 2); mapCtx.stroke();
     }
-    mapCtx.fillStyle = isSubtleStill ? 'rgba(168,85,247,0.14)' : st.halo;
-    mapCtx.beginPath(); mapCtx.arc(tx, ty, isSubtleStill ? 12 : (t.kind === 'PET' ? 14 : 19), 0, Math.PI * 2); mapCtx.fill();
-    mapCtx.fillStyle = isSubtleStill ? 'rgba(192,132,252,0.75)' : st.color;
-    mapCtx.beginPath(); mapCtx.arc(tx, ty, isSubtleStill ? 5 : (t.kind === 'PET' ? 5.5 : 7), 0, Math.PI * 2); mapCtx.fill();
+    mapCtx.fillStyle = st.halo;
+    mapCtx.beginPath(); mapCtx.arc(tx, ty, t.kind === 'PET' ? 14 : 19, 0, Math.PI * 2); mapCtx.fill();
+    mapCtx.fillStyle = st.color;
+    mapCtx.beginPath(); mapCtx.arc(tx, ty, t.kind === 'PET' ? 5.5 : 7, 0, Math.PI * 2); mapCtx.fill();
 
     const tag = `#${t.id} ${t.ble_name ? t.ble_name : st.label}` + (t.breath_rpm > 0 ? ` (${t.breath_rpm}rpm)` : '');
-    mapCtx.fillStyle = isSubtleStill ? '#cbd5e1' : '#fff';
-    mapCtx.font = isSubtleStill ? '10px system-ui' : 'bold 11px system-ui';
+    mapCtx.fillStyle = '#fff';
+    mapCtx.font = 'bold 11px system-ui';
     mapCtx.fillText(tag, tx + 10, ty - 7);
   });
 
   if (document.getElementById('chkBle').checked) {
     (state.ble || []).forEach(b => {
       if (b.x == null || b.y == null) return;
+      // In "Solo movimiento" mode, hide unlabeled random BLE dots so they don't look like radar ghosts
+      if (motionOnly && !b.known) return;
       if (!b.known && b.observers < 2) return;
       const [bx, by] = tf.toPx(b.x, b.y);
       mapCtx.fillStyle = b.known ? '#22c55e' : '#38bdf8';
