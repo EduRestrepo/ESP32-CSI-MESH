@@ -221,11 +221,13 @@ class CsiMeshEngine:
         self.rf_interference_until: float = 0.0
         self._rf_int_streak: int = 0
 
-        # Multi-layer 2D RTI heatmaps
+        # Multi-layer 2D RTI heatmaps & per-edge smoothed energies for CLEAN deconvolution
         self.heatmap = np.zeros((GRID_H, GRID_W), dtype=np.float32)
         self.motion_map = np.zeros((GRID_H, GRID_W), dtype=np.float32)
         self.still_map = np.zeros((GRID_H, GRID_W), dtype=np.float32)
         self.pet_map = np.zeros((GRID_H, GRID_W), dtype=np.float32)
+        self._edge_ema_m: Dict[Tuple[int, int], float] = {}
+        self._edge_ema_s: Dict[Tuple[int, int], float] = {}
 
         # 24-hour accumulated traffic heatmap (persisted periodically to disk)
         self.traffic_map = np.zeros((GRID_H, GRID_W), dtype=np.float32)
@@ -887,29 +889,42 @@ class CsiMeshEngine:
 
             classified_edges.append(((a_id, b_id), edge_cls, est_avg, din_avg, max_din, rpm, x1, y1, x2, y2))
 
+        edge_w_map: Dict[Tuple[int, int], np.ndarray] = {}
+        edge_geom_map: Dict[Tuple[int, int], Tuple[float, float, float, float, float, float]] = {}
+        active_pairs_this_tick: List[Tuple[int, int]] = []
+
         for (a_id, b_id), edge_cls, est_avg, din_avg, max_din, rpm, x1, y1, x2, y2 in classified_edges:
             # Suppress distant human-motion sidelobe pet alerts when >=3 edges are strongly moving
             if edge_cls == "PET" and n_moving_edges >= 3:
                 edge_cls = "EMPTY"
 
+            pair = (a_id, b_id)
             link_len = math.hypot(x2 - x1, y2 - y1)
             d1 = np.sqrt((gx - x1) ** 2 + (gy - y1) ** 2)
             d2 = np.sqrt((gx - x2) ** 2 + (gy - y2) ** 2)
             excess = np.maximum(0.0, (d1 + d2) - link_len)
             sigma = max(0.32, min(0.85, 0.14 * link_len))
             weight = np.exp(-excess / sigma)
+            edge_w_map[pair] = weight
+            edge_geom_map[pair] = (x1, y1, x2, y2, link_len, sigma)
+            active_pairs_this_tick.append(pair)
 
             # Empty edges naturally dilute overlapping corners in w_den
             w_den += weight * (1.20 if edge_cls in ("EMPTY", "FAN_NOISE") else 1.0)
+            val_m_raw = 0.0
+            val_s_raw = 0.0
             if edge_cls == "PERSON_MOVING":
-                val_m = min(2.0, (din_avg / 2.2) * 0.85 + min(1.0, est_avg / 8.0) * 0.35)
-                m_num += weight * max(0.45, val_m)
+                val_m_raw = max(0.45, min(2.4, (din_avg / 2.2) * 0.85 + min(1.0, est_avg / 8.0) * 0.35))
+                m_num += weight * val_m_raw
             elif edge_cls == "PERSON_STILL":
-                val_s = min(1.6, (est_avg / 4.5) * 0.85 + 0.25)
-                s_num += weight * max(0.40, val_s)
+                val_s_raw = max(0.40, min(2.4, (est_avg / 4.5) * 0.70 + 0.25))
+                s_num += weight * val_s_raw
             elif edge_cls == "PET":
                 val_p = min(1.25, max(0.70, max_din * 0.72))
                 p_num += weight * val_p
+
+            self._edge_ema_m[pair] = 0.35 * self._edge_ema_m.get(pair, 0.0) + 0.65 * val_m_raw
+            self._edge_ema_s[pair] = 0.55 * self._edge_ema_s.get(pair, 0.0) + 0.45 * val_s_raw
 
             edge_info.append({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "cls": edge_cls, "rpm": rpm, "est": est_avg})
 
@@ -954,23 +969,69 @@ class CsiMeshEngine:
         for tr in self.tracks.values():
             tr.predict(now, rw, rh)
 
-        # 6) Extract unified detections (suppressed during RF microwave interference so zero ghosts spawn!)
+        # 6) Extract targets via iterative CLEAN Deconvolution (explain-and-subtract per edge)
+        # Eliminates opposite-endpoint double counting (e.g. walking N2<->N3 spawning clones on both N2 and N3!)
         detections: List[Tuple[float, float, str, float, float]] = []
         if not self.rf_interference:
-            h_max = float(np.max(human_map))
-            dyn_min = max(0.36, h_max * 0.52)
-            for px, py, val, ri, ci in self._extract_peaks(human_map, gx, gy, min_val=dyn_min, min_sep_m=2.6, max_peaks=4):
-                mv = float(self.motion_map[ri, ci])
-                sv = float(self.still_map[ri, ci])
-                if mv >= 0.22 and mv >= sv * 0.72:
-                    detections.append((px, py, "PERSON_MOVING", min(1.0, val / 1.1), 0.0))
-                else:
-                    near_rpms = [
-                        e["rpm"] for e in edge_info
-                        if e["rpm"] > 6.0 and math.hypot(px - 0.5 * (e["x1"] + e["x2"]), py - 0.5 * (e["y1"] + e["y2"])) < 4.0
-                    ]
-                    rpm = round(float(np.median(near_rpms)), 1) if near_rpms else 0.0
-                    detections.append((px, py, "PERSON_STILL", min(1.0, val / 1.1), rpm))
+            rem_m = {pair: self._edge_ema_m.get(pair, 0.0) for pair in active_pairs_this_tick}
+            rem_s = {pair: self._edge_ema_s.get(pair, 0.0) for pair in active_pairs_this_tick}
+
+            for it in range(4):
+                cm_num = np.zeros((GRID_H, GRID_W), dtype=np.float32)
+                cs_num = np.zeros((GRID_H, GRID_W), dtype=np.float32)
+                for pair in active_pairs_this_tick:
+                    if rem_m[pair] > 0.05:
+                        cm_num += edge_w_map[pair] * rem_m[pair]
+                    if rem_s[pair] > 0.05:
+                        cs_num += edge_w_map[pair] * rem_s[pair]
+                cm_field = cm_num / w_den
+                cs_field = cs_num / w_den
+                ch_field = np.maximum(cm_field, cs_field) + 0.20 * np.minimum(cm_field, cs_field)
+
+                peak_val = float(np.max(ch_field))
+                min_req = 0.36 if it == 0 else 0.38
+                if peak_val < min_req:
+                    break
+
+                flat_idx = int(np.argmax(ch_field))
+                r, c = divmod(flat_idx, GRID_W)
+                r0, r1 = max(0, r - 2), min(GRID_H, r + 3)
+                c0, c1 = max(0, c - 2), min(GRID_W, c + 3)
+                sub = ch_field[r0:r1, c0:c1]
+                m_mask = sub >= (peak_val * 0.82)
+                w_sub = np.power(sub[m_mask] / (peak_val + 1e-6), 4.0)
+                s_sub = float(np.sum(w_sub)) + 1e-6
+                px = float(np.sum(gx[r0:r1, c0:c1][m_mask] * w_sub) / s_sub)
+                py = float(np.sum(gy[r0:r1, c0:c1][m_mask] * w_sub) / s_sub)
+
+                mv = float(cm_field[r, c])
+                sv = float(cs_field[r, c])
+                is_mov_det = (mv >= 0.22 and mv >= sv * 0.72)
+
+                # Consume RF edges passing through this target so the far endpoint cannot spawn a duplicate
+                full_cut = 0.28 if is_mov_det else 0.36
+                part_cut = 0.14 if is_mov_det else 0.16
+                for pair in active_pairs_this_tick:
+                    x1, y1, x2, y2, llen, sig = edge_geom_map[pair]
+                    ex_p = max(0.0, math.hypot(px - x1, py - y1) + math.hypot(px - x2, py - y2) - llen)
+                    pw = math.exp(-ex_p / sig)
+                    if pw >= full_cut:
+                        rem_m[pair] = 0.0
+                        rem_s[pair] = 0.0
+                    elif pw >= part_cut:
+                        rem_m[pair] *= (1.0 - pw)
+                        rem_s[pair] *= (1.0 - pw)
+
+                if all(math.hypot(px - dx, py - dy) >= 1.80 for dx, dy, _, _, _ in detections):
+                    if is_mov_det:
+                        detections.append((px, py, "PERSON_MOVING", min(1.0, peak_val / 1.1), 0.0))
+                    else:
+                        near_rpms = [
+                            e["rpm"] for e in edge_info
+                            if e["rpm"] > 6.0 and math.hypot(px - 0.5 * (e["x1"] + e["x2"]), py - 0.5 * (e["y1"] + e["y2"])) < 4.0
+                        ]
+                        rpm = round(float(np.median(near_rpms)), 1) if near_rpms else 0.0
+                        detections.append((px, py, "PERSON_STILL", min(1.0, peak_val / 1.1), rpm))
 
             for px, py, val, _ri, _ci in self._extract_peaks(self.pet_map, gx, gy, min_val=0.22, min_sep_m=1.8, max_peaks=2):
                 if any(math.hypot(px - dx, py - dy) < 1.60 for dx, dy, _, _, _ in detections):
