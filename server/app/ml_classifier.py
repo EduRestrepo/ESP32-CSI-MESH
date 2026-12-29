@@ -9,12 +9,12 @@ import numpy as np
 from app.storage import DATA_DIR, ML_DATASET_FILE, ML_MODEL_FILE
 
 ML_LABELS = {
-    "empty": "Sala vacía",
-    "person_still": "1 Persona quieta",
-    "person_walking": "Persona caminando",
-    "multi_people": "Varias personas",
-    "pet": "Mascota (gato / perro)",
-    "microwave": "Microondas / Interferencia RF",
+    "empty": "Empty room",
+    "person_still": "1 Person still",
+    "person_walking": "Person walking",
+    "multi_people": "Multiple people",
+    "pet": "Pet (cat / dog)",
+    "microwave": "Microwave / RF interference",
 }
 
 # Fixed canonical 6 undirected edges of the 4-node quadrilateral (N0..N3)
@@ -111,7 +111,7 @@ class SceneMlClassifier:
 
     def start_recording(self, label: str, duration_s: float = 15.0) -> Dict[str, Any]:
         if label not in ML_LABELS:
-            return {"ok": False, "error": f"Etiqueta desconocida: {label}"}
+            return {"ok": False, "error": f"Unknown label: {label}"}
         self.rec_label = label
         self.rec_until = time.time() + max(5.0, min(60.0, duration_s))
         self.rec_added = 0
@@ -152,7 +152,7 @@ class SceneMlClassifier:
 
     def train(self) -> Dict[str, Any]:
         if not ML_DATASET_FILE.exists():
-            return {"ok": False, "error": "No hay muestras grabadas aún. Graba al menos 2 clases primero."}
+            return {"ok": False, "error": "No recorded samples yet. Record at least 2 classes first."}
         X, y = [], []
         with open(ML_DATASET_FILE, "r", encoding="utf-8") as f:
             for line in f:
@@ -166,9 +166,9 @@ class SceneMlClassifier:
 
         classes = sorted(set(y))
         if len(classes) < 2:
-            return {"ok": False, "error": f"Necesitas al menos 2 clases grabadas (ahora solo tienes: {classes})."}
+            return {"ok": False, "error": f"At least 2 recorded classes are required (currently: {classes})."}
         if len(X) < 20:
-            return {"ok": False, "error": f"Muy pocas muestras ({len(X)}). Graba al menos 10–15 s por clase."}
+            return {"ok": False, "error": f"Too few samples ({len(X)}). Record at least 10–15 s per class."}
 
         from sklearn.ensemble import RandomForestClassifier
         from sklearn.model_selection import cross_val_score

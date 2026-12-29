@@ -115,7 +115,7 @@ class NodeRuntime:
 @dataclass
 class BleDeviceRuntime:
     mac: str
-    vendor: str = "Desconocido"
+    vendor: str = "Unknown"
     addr_type: int = 0
     tx_power: int = -58
     rssi_by_node: Dict[int, float] = field(default_factory=dict)
@@ -140,7 +140,7 @@ class TrackedTarget:
     p_vel: float = 1.0
     kind: str = "PERSON_MOVING"
     confidence: float = 0.5
-    zone: str = "Zona general"
+    zone: str = "General area"
     breath_rpm: float = 0.0
     ble_name: str = ""
     hits: int = 1                 # Birth hysteresis: requires >=3 consecutive hits to display!
@@ -244,7 +244,7 @@ class CsiMeshEngine:
 
         # Global fusion state
         self.global_class: str = "EMPTY"
-        self.global_label: str = "Esperando paquetes CSI..."
+        self.global_label: str = "Waiting for CSI packets..."
         self.global_motion: float = 0.0
         self.global_breath_rpm: float = 0.0
         self.unknown_presence: bool = False
@@ -386,13 +386,13 @@ class CsiMeshEngine:
         self.cal_state = "waiting_quiet"
         self.cal_started_at = now
         self.cal_quiet_since = 0.0
-        self.cal_message = "Esperando calma en la sala (sin movimiento ni microondas)..."
+        self.cal_message = "Waiting for room stillness (no motion or microwave)..."
         return {"ok": True, "state": self.cal_state}
 
     def _begin_baseline_capture(self, now: float) -> None:
         self.cal_state = "capturing"
         self.cal_started_at = now
-        self.cal_message = "Capturando referencia limpia de sala vacía..."
+        self.cal_message = "Capturing clean empty-room baseline..."
         for link in self.links.values():
             link.empty_baseline = None
             link.dynamic_baseline = None
@@ -426,9 +426,9 @@ class CsiMeshEngine:
             else:
                 self.cal_quiet_since = 0.0
                 if self.rf_interference:
-                    self.cal_message = "Interferencia RF / microondas activa; esperando calma..."
+                    self.cal_message = "RF / microwave interference active; waiting for calm..."
                 else:
-                    self.cal_message = "Hay movimiento en la sala; esperando 1.5 s de calma..."
+                    self.cal_message = "Motion detected in room; waiting 1.5 s for stillness..."
                 # Fallback timeout after 10 s so manual click always completes eventually
                 if now - self.cal_started_at > 10.0:
                     self._begin_baseline_capture(now)
@@ -439,12 +439,12 @@ class CsiMeshEngine:
                 self._persist_baselines()
                 self._baseline_dirty = False
                 self.cal_state = "done"
-                self.cal_message = "Calibración guardada en disco (persistente)."
+                self.cal_message = "Calibration saved to disk (persistent)."
             elif now - self.cal_started_at > 6.0:
                 self._persist_baselines()
                 self._baseline_dirty = False
                 self.cal_state = "done"
-                self.cal_message = "Calibración completada y guardada."
+                self.cal_message = "Calibration completed and saved."
 
     # ========================================================================
     # Dual-Baseline CSI Signal Processing & FFT Classifier
@@ -670,7 +670,7 @@ class CsiMeshEngine:
         if dev is None:
             dev = BleDeviceRuntime(
                 mac=mac,
-                vendor=BLE_VENDORS.get(company_id, f"0x{company_id:04X}" if company_id else "Genérico"),
+                vendor=BLE_VENDORS.get(company_id, f"0x{company_id:04X}" if company_id else "Generic"),
                 addr_type=addr_type,
             )
             self.ble_devices[mac] = dev
@@ -1202,7 +1202,7 @@ class CsiMeshEngine:
 
         if not active_links:
             self.global_class = "EMPTY"
-            self.global_label = "Esperando paquetes CSI..."
+            self.global_label = "Waiting for CSI packets..."
             self.global_motion = 0.0
             self.global_breath_rpm = 0.0
             self.unknown_presence = False
@@ -1215,7 +1215,7 @@ class CsiMeshEngine:
 
         if self.rf_interference:
             self.global_class = "RF_INTERFERENCE"
-            self.global_label = "INTERFERENCIA RF 2.4 GHz (Microondas / ruido banda ancha) — Rastreo pausado"
+            self.global_label = "2.4 GHz RF INTERFERENCE (Microwave / broadband noise) — Tracking paused"
             self.unknown_presence = False
             return
 
@@ -1227,11 +1227,11 @@ class CsiMeshEngine:
 
         parts = []
         if n_mov:
-            parts.append(f"{n_mov} persona{'s' if n_mov > 1 else ''} moviéndose")
+            parts.append(f"{n_mov} {'people' if n_mov > 1 else 'person'} moving")
         if n_still:
-            parts.append(f"{n_still} quieta{'s' if n_still > 1 else ''}")
+            parts.append(f"{n_still} still")
         if n_pet:
-            parts.append(f"{n_pet} mascota{'s' if n_pet > 1 else ''}")
+            parts.append(f"{n_pet} pet{'s' if n_pet > 1 else ''}")
 
         ml_suffix = ""
         if self.ml.pred_label and self.ml.pred_confidence >= 0.55:
@@ -1239,19 +1239,19 @@ class CsiMeshEngine:
 
         if n_mov > 0:
             self.global_class = "PERSON_MOVING"
-            self.global_label = "DETECTADO: " + " + ".join(parts) + ml_suffix
+            self.global_label = "DETECTED: " + " + ".join(parts) + ml_suffix
         elif n_still > 0:
             self.global_class = "PERSON_STILL"
-            self.global_label = "PRESENCIA EN REPOSO: " + " + ".join(parts) + ml_suffix
+            self.global_label = "STATIC PRESENCE: " + " + ".join(parts) + ml_suffix
         elif n_pet > 0:
             self.global_class = "PET"
-            self.global_label = "MASCOTA DETECTADA: " + " + ".join(parts) + ml_suffix
+            self.global_label = "PET DETECTED: " + " + ".join(parts) + ml_suffix
         elif any(l.classification == "FAN_NOISE" for l in active_links):
             self.global_class = "FAN_NOISE"
-            self.global_label = "Interferencia periódica filtrada (posible ventilador)"
+            self.global_label = "Periodic interference filtered (possible fan)"
         else:
             self.global_class = "EMPTY"
-            self.global_label = "Entorno despejado" + ml_suffix
+            self.global_label = "Area clear" + ml_suffix
 
     def _match_known_ble(self, x: float, y: float) -> str:
         known_cfg = self.store.get("known_ble", {})
@@ -1271,7 +1271,7 @@ class CsiMeshEngine:
             y1, y2 = min(z["y1"], z["y2"]), max(z["y1"], z["y2"])
             if x1 <= x <= x2 and y1 <= y <= y2:
                 return z["name"]
-        return "Zona general"
+        return "General area"
 
     # ========================================================================
     # Auto-Layout Nodes by Pairwise RSSI (2D MDS / Spring-Force)
@@ -1298,7 +1298,7 @@ class CsiMeshEngine:
             dists[pair] = float(max(0.8, min(max_d, d)))
 
         if not dists:
-            return {"ok": False, "reason": "No hay suficientes enlaces RSSI aún", "distances": {}}
+            return {"ok": False, "reason": "Not enough RSSI links yet", "distances": {}}
 
         cx, cy = rw * 0.5, rh * 0.5
         pos = {

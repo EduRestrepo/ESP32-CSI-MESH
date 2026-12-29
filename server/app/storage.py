@@ -14,13 +14,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "room": {
         "width_m": 10.0,
         "height_m": 7.5,
-        "name": "Mi Vivienda",
+        "name": "My Home",
     },
     "nodes": {
-        "0": {"id": 0, "name": "Router Wi-Fi", "chip": "AP", "x": 1.2, "y": 1.2},
+        "0": {"id": 0, "name": "Wi-Fi Router", "chip": "AP", "x": 1.2, "y": 1.2},
         "1": {"id": 1, "name": "Master ESP32-S3", "chip": "ESP32-S3", "x": 2.0, "y": 6.0},
-        "2": {"id": 2, "name": "Nodo 2 ESP32-S3", "chip": "ESP32-S3", "x": 8.2, "y": 5.8},
-        "3": {"id": 3, "name": "Nodo 3 ESP32-C3", "chip": "ESP32-C3", "x": 7.8, "y": 1.6},
+        "2": {"id": 2, "name": "Node 2 ESP32-S3", "chip": "ESP32-S3", "x": 8.2, "y": 5.8},
+        "3": {"id": 3, "name": "Node 3 ESP32-C3", "chip": "ESP32-C3", "x": 7.8, "y": 1.6},
     },
     "walls": [
         {"x1": 0.3, "y1": 0.3, "x2": 9.7, "y2": 0.3, "material": "exterior"},
@@ -29,13 +29,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         {"x1": 0.3, "y1": 7.2, "x2": 0.3, "y2": 0.3, "material": "exterior"},
     ],
     "zones": [
-        {"name": "Salón", "x1": 0.3, "y1": 0.3, "x2": 5.2, "y2": 7.2},
-        {"name": "Pasillo / Habitación", "x1": 5.2, "y1": 0.3, "x2": 9.7, "y2": 7.2},
+        {"name": "Living Room", "x1": 0.3, "y1": 0.3, "x2": 5.2, "y2": 7.2},
+        {"name": "Hallway / Bedroom", "x1": 5.2, "y1": 0.3, "x2": 9.7, "y2": 7.2},
     ],
     "attenuation_points": [],
     "known_ble": {},
     "settings": {
-        "motion_threshold": 1.8,
+        "motion_threshold": 2.1,
         "breath_threshold": 0.40,
         "pet_sensitivity": 1.0,
         "ble_tx_ref": -58.0,

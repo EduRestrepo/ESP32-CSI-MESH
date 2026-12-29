@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>ESP32-CSI Mesh + BLE · Tomografía RF 2D + ML</title>
+<title>ESP32-CSI Mesh + BLE · 2D RF Tomography & ML</title>
 <style>
   :root {
     --bg:#060a13; --panel:#0d1526; --panel2:#09101f; --border:#1c2b4a;
@@ -80,23 +80,17 @@
 <div class="wrap">
   <header>
     <h1>
-      <span>ESP32-CSI Mesh + BLE · Tomografía RF 2D + ML</span>
-      <span class="badge EMPTY" id="globalBadge">Conectando...</span>
+      <span>ESP32-CSI Mesh + BLE · 2D RF Tomography &amp; ML</span>
+      <span class="badge EMPTY" id="globalBadge">Connecting...</span>
     </h1>
     <div class="controls">
-      <button class="primary" id="btnRecal" title="Espera calma automática y guarda la referencia de sala vacía en disco">Recalibrar sala vacía</button>
-      <label class="muted">Umbral: <b id="lblThresh">1.8</b>
-        <input type="range" id="rngThresh" min="0.5" max="6" step="0.1" value="1.8" style="width:74px">
-      </label>
-      <label class="muted">Mascotas: <b id="lblPet">1.0</b>
-        <input type="range" id="rngPet" min="0.5" max="2.2" step="0.1" value="1.0" style="width:66px">
-      </label>
+      <button class="primary" id="btnRecal" title="Waits automatically for room stillness and saves the empty-room baseline to disk">Recalibrate Empty Room</button>
       <select id="selSim">
-        <option value="off">Simulador: OFF (Real)</option>
-        <option value="multi">Demo: 2 Personas + Mascota</option>
-        <option value="walking">Demo: 1 Persona caminando</option>
-        <option value="breathing">Demo: 1 Persona quieta</option>
-        <option value="pet">Demo: Mascota</option>
+        <option value="off">Simulator: OFF (Live)</option>
+        <option value="multi">Demo: 2 People + Pet</option>
+        <option value="walking">Demo: 1 Person Walking</option>
+        <option value="breathing">Demo: 1 Person Still</option>
+        <option value="pet">Demo: Pet</option>
       </select>
     </div>
   </header>
@@ -104,63 +98,63 @@
   <div id="alertBar" class="alert-bar"></div>
 
   <div class="kpis">
-    <div class="card"><div class="lbl">Personas moviéndose</div><div class="val" id="kpiMov" style="color:#fca5a5">0</div></div>
-    <div class="card"><div class="lbl">Personas quietas / resp.</div><div class="val" id="kpiStill" style="color:#d8b4fe">0</div></div>
-    <div class="card"><div class="lbl">Mascotas (gato/perro)</div><div class="val" id="kpiPets" style="color:#fcd34d">0</div></div>
-    <div class="card"><div class="lbl">Predicción ML</div><div class="val" id="kpiMl" style="font-size:.95rem;color:#7dd3fc">Sin entrenar</div></div>
-    <div class="card"><div class="lbl">Respiración / Enlaces</div><div class="val" id="kpiMesh">- / 0</div></div>
+    <div class="card"><div class="lbl">People Moving</div><div class="val" id="kpiMov" style="color:#fca5a5">0</div></div>
+    <div class="card"><div class="lbl">People Still / Breath</div><div class="val" id="kpiStill" style="color:#d8b4fe">0</div></div>
+    <div class="card"><div class="lbl">Pets (Cat / Dog)</div><div class="val" id="kpiPets" style="color:#fcd34d">0</div></div>
+    <div class="card"><div class="lbl">ML Prediction</div><div class="val" id="kpiMl" style="font-size:.95rem;color:#7dd3fc">Untrained</div></div>
+    <div class="card"><div class="lbl">Breathing / Links</div><div class="val" id="kpiMesh">- / 0</div></div>
     <div class="card"><div class="lbl">BLE / UDP RX</div><div class="val" id="kpiBleUdp">0 / 0</div></div>
   </div>
 
   <div class="main-grid">
-    <!-- MAPA 2D INTERACTIVO -->
+    <!-- INTERACTIVE 2D FLOORPLAN -->
     <div class="panel">
       <div class="panel-hdr">
-        <div class="panel-title">Mapa 2D · Kalman Multi-Objetivo + Tránsito 24h + Paredes + BLE</div>
-        <div class="muted" id="mapHint">Arrastra nodos para colocarlos según tu vivienda</div>
+        <div class="panel-title">2D Radar · Kalman Multi-Target · 24h Traffic · Walls · BLE</div>
+        <div class="muted" id="mapHint">Drag nodes N0..N3 to match your home layout</div>
       </div>
       <div class="toolbar">
-        <button id="modeNodes" class="active">Mover nodos</button>
-        <button id="btnAutoLayout" class="primary">Auto-ubicar (RSSI)</button>
-        <button id="modeWalls">Dibujar paredes</button>
-        <button id="modeScan">Escáner obstáculos</button>
-        <button id="btnUndoWall">Deshacer pared</button>
-        <button id="btnClearScan" class="danger">Limpiar escáner</button>
-        <button id="btnClearTraffic" class="danger">Limpiar 24h</button>
+        <button id="modeNodes" class="active">Move Nodes</button>
+        <button id="btnAutoLayout" class="primary">Auto-Layout (RSSI)</button>
+        <button id="modeWalls">Draw Walls</button>
+        <button id="modeScan">Obstacle Scanner</button>
+        <button id="btnUndoWall">Undo Wall</button>
+        <button id="btnClearScan" class="danger">Clear Scanner</button>
+        <button id="btnClearTraffic" class="danger">Clear 24h</button>
       </div>
       <div class="toolbar">
-        <label><input type="checkbox" id="chkMotionOnly" checked> Solo movimiento</label>
-        <label><input type="checkbox" id="chkHeat" checked> Heatmap RTI</label>
-        <label><input type="checkbox" id="chkLinks" checked> Enlaces Fresnel</label>
-        <label><input type="checkbox" id="chkTraffic"> Tránsito 24h</label>
-        <label><input type="checkbox" id="chkAtten" checked> Obstáculos RF</label>
+        <label><input type="checkbox" id="chkMotionOnly" checked> Motion Only</label>
+        <label><input type="checkbox" id="chkHeat" checked> RTI Heatmap</label>
+        <label><input type="checkbox" id="chkLinks" checked> Fresnel Links</label>
+        <label><input type="checkbox" id="chkTraffic"> 24h Traffic</label>
+        <label><input type="checkbox" id="chkAtten" checked> RF Obstacles</label>
         <label><input type="checkbox" id="chkBle" checked> BLE 2D</label>
         <span style="display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:8px;border:1px solid var(--border);background:var(--panel2);color:var(--text)">
-          Sensibilidad visual: <b id="lblHeatSens">Media</b>
+          Visual Sensitivity: <b id="lblHeatSens">Medium</b>
           <input type="range" id="rngHeatSens" min="0.15" max="0.72" step="0.03" value="0.42" style="width:74px;padding:0">
         </span>
       </div>
       <canvas id="mapCanvas"></canvas>
       <div class="legend">
-        <span><span class="dot PERSON_MOVING"></span>Persona moviéndose</span>
-        <span><span class="dot PERSON_STILL"></span>Persona quieta / respiración</span>
-        <span><span class="dot PET"></span>Mascota (gato / perro)</span>
-        <span><span class="dot on"></span>BLE conocido</span>
+        <span><span class="dot PERSON_MOVING"></span>Person moving</span>
+        <span><span class="dot PERSON_STILL"></span>Person still / breathing</span>
+        <span><span class="dot PET"></span>Pet (cat / dog)</span>
+        <span><span class="dot on"></span>Known BLE</span>
       </div>
       <div class="toolbar" style="margin-top:8px;margin-bottom:0">
-        <span>Plano (m):</span>
+        <span>Floorplan (m):</span>
         <input id="inW" type="number" step="0.5" min="3" max="30" style="width:65px"> ×
         <input id="inH" type="number" step="0.5" min="3" max="30" style="width:65px">
-        <button id="btnSaveRoom">Aplicar</button>
+        <button id="btnSaveRoom">Apply</button>
         <span class="muted" id="scanInfo"></span>
       </div>
     </div>
 
-    <!-- PANELES LATERALES -->
+    <!-- SIDE PANELS -->
     <div style="display:flex;flex-direction:column;gap:12px">
       <div class="panel">
         <div class="panel-hdr">
-          <div class="panel-title">Objetivos Confirmados (Filtro Kalman 2D)</div>
+          <div class="panel-title">Confirmed Targets (2D Kalman Filter)</div>
           <span class="muted" id="zoneSummary"></span>
         </div>
         <div id="targetsList"></div>
@@ -168,8 +162,8 @@
 
       <div class="panel">
         <div class="panel-hdr">
-          <div class="panel-title">Malla ESP-NOW y Enlaces CSI (hasta 9 enlaces / 6 aristas)</div>
-          <span class="muted">Clic en enlace → FFT</span>
+          <div class="panel-title">ESP-NOW Mesh &amp; CSI Links (up to 9 links / 6 edges)</div>
+          <span class="muted">Click link → FFT</span>
         </div>
         <div id="nodesList"></div>
         <div style="margin-top:8px;max-height:165px;overflow-y:auto" id="linksList"></div>
@@ -177,13 +171,13 @@
 
       <div class="panel">
         <div class="panel-hdr">
-          <div class="panel-title">Fusión Bluetooth (BLE)</div>
-          <span class="muted">Etiqueta móviles, relojes o collares</span>
+          <div class="panel-title">Bluetooth (BLE) Fusion</div>
+          <span class="muted">Tag phones, watches, or pet collars</span>
         </div>
         <div class="ble-scroll">
           <table>
             <thead>
-              <tr><th>Dispositivo / MAC</th><th>Fabricante</th><th>RSSI Nodos</th><th>Dist.</th><th></th></tr>
+              <tr><th>Device / MAC</th><th>Vendor</th><th>Node RSSI</th><th>Dist.</th><th></th></tr>
             </thead>
             <tbody id="bleBody"></tbody>
           </table>
@@ -192,33 +186,33 @@
     </div>
   </div>
 
-  <!-- BLOQUE 2: ENTRENADOR ML LOCAL (PERSONAS · QUIETAS · MASCOTAS · MICROONDAS) -->
+  <!-- TRAINABLE LOCAL ML CLASSIFIER -->
   <div class="panel" style="margin-bottom:14px">
     <div class="panel-hdr">
-      <div class="panel-title">Clasificador ML Entrenable (RandomForest calibrado a tu casa)</div>
+      <div class="panel-title">Trainable ML Scene Classifier (RandomForest)</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-        <span class="muted" id="mlStatus">Graba 15 s de al menos 2 escenas y pulsa Entrenar</span>
-        <button class="ok" id="btnMlTrain">Entrenar modelo ML</button>
-        <button class="danger" id="btnMlClear">Borrar dataset</button>
+        <span class="muted" id="mlStatus">Record 15 s of at least 2 scenes and click Train Model</span>
+        <button class="ok" id="btnMlTrain">Train ML Model</button>
+        <button class="danger" id="btnMlClear">Clear Dataset</button>
       </div>
     </div>
     <div class="ml-grid" id="mlButtons"></div>
     <div class="muted" id="mlProbs"></div>
   </div>
 
-  <!-- SUBPORTADORAS OFDM + ESPECTRO FFT -->
+  <!-- OFDM SUBCARRIERS + FFT SPECTRUM -->
   <div class="sub-grid">
     <div class="panel">
       <div class="panel-hdr">
-        <div class="panel-title">Subportadoras OFDM — Enlace <span id="selLinkLbl">-</span></div>
-        <span class="muted">Azul: actual · Gris: referencia sala vacía</span>
+        <div class="panel-title">OFDM Subcarriers — Link <span id="selLinkLbl">-</span></div>
+        <span class="muted">Blue: live · Gray: empty-room baseline</span>
       </div>
       <canvas id="subCanvas"></canvas>
     </div>
     <div class="panel">
       <div class="panel-hdr">
-        <div class="panel-title">Espectro FFT (Respiración · Caminar · Mascota/Ventilador)</div>
-        <span class="muted">Morado: Resp | Rojo: Persona | Ámbar: Mascota/Rápido</span>
+        <div class="panel-title">FFT Spectrum (Breathing · Walking · Pet / Fan)</div>
+        <span class="muted">Purple: Breath | Red: Walk | Amber: Pet / Fast</span>
       </div>
       <canvas id="fftCanvas"></canvas>
     </div>
@@ -248,9 +242,9 @@ const fftCv = document.getElementById('fftCanvas');
 const fftCtx = fftCv.getContext('2d');
 
 const KIND_STYLE = {
-  PERSON_MOVING: { color: '#ef4444', halo: 'rgba(239,68,68,0.28)', label: 'Persona (mov.)' },
-  PERSON_STILL:  { color: '#a855f7', halo: 'rgba(168,85,247,0.28)', label: 'Persona (quieta)' },
-  PET:           { color: '#f59e0b', halo: 'rgba(245,158,11,0.30)', label: 'Mascota' },
+  PERSON_MOVING: { color: '#ef4444', halo: 'rgba(239,68,68,0.28)', label: 'Person (moving)' },
+  PERSON_STILL:  { color: '#a855f7', halo: 'rgba(168,85,247,0.28)', label: 'Person (still)' },
+  PET:           { color: '#f59e0b', halo: 'rgba(245,158,11,0.30)', label: 'Pet' },
 };
 
 function prepCanvas(cv, ctx) {
@@ -612,10 +606,10 @@ function renderPanels() {
   const ab = document.getElementById('alertBar');
   if (state.rf_interference && state.rf_interference.active) {
     ab.className = 'alert-bar rf';
-    ab.textContent = `⚠️ INTERFERENCIA RF 2.4 GHz DETECTADA (score ${(state.rf_interference.score * 100).toFixed(0)}%) — Posible microondas activo. Rastreo pausado para evitar fantasmas.`;
+    ab.textContent = `⚠️ 2.4 GHz RF INTERFERENCE DETECTED (score ${(state.rf_interference.score * 100).toFixed(0)}%) — Possible active microwave. Tracking paused to prevent ghosts.`;
   } else if (state.calibration && (state.calibration.state === 'waiting_quiet' || state.calibration.state === 'capturing')) {
     ab.className = 'alert-bar cal';
-    ab.textContent = `⏳ Calibración inteligente: ${state.calibration.message}`;
+    ab.textContent = `⏳ Smart Calibration: ${state.calibration.message}`;
   } else {
     ab.className = 'alert-bar';
     ab.textContent = '';
@@ -628,22 +622,17 @@ function renderPanels() {
   const ml = state.ml || {};
   document.getElementById('kpiMl').textContent = ml.trained
     ? `${ml.prediction_text || '-'} (${Math.round((ml.confidence || 0) * 100)}%)`
-    : 'Sin entrenar';
+    : 'Untrained';
 
   const activeLinks = state.links.filter(l => l.active);
   const brTxt = g.breath_rpm > 0 ? `${g.breath_rpm} rpm` : '-';
   document.getElementById('kpiMesh').textContent = `${brTxt} / ${activeLinks.length} RF`;
   document.getElementById('kpiBleUdp').textContent = `${state.ble.length} / ${state.udp_rx_total}`;
-  document.getElementById('scanInfo').textContent = `Puntos RF: ${(state.attenuation_points || []).length}`;
+  document.getElementById('scanInfo').textContent = `RF Points: ${(state.attenuation_points || []).length}`;
 
   if (!roomInitDone) {
     document.getElementById('inW').value = state.room.width_m;
     document.getElementById('inH').value = state.room.height_m;
-    document.getElementById('rngThresh').value = state.settings.motion_threshold;
-    document.getElementById('lblThresh').textContent = state.settings.motion_threshold;
-    const ps = state.settings.pet_sensitivity || 1.0;
-    document.getElementById('rngPet').value = ps;
-    document.getElementById('lblPet').textContent = ps;
     roomInitDone = true;
   }
 
@@ -669,7 +658,7 @@ function renderPanels() {
       <div><span class="dot ${t.kind}"></span><b>#${t.id} ${st.label}</b></div>
       <div class="muted">${extra.join(' · ')}</div>
     </div>`;
-  }).join('') : '<div class="muted">Sin objetivos confirmados</div>';
+  }).join('') : '<div class="muted">No confirmed targets</div>';
   if (tHtml !== lastTargetsHtml) { document.getElementById('targetsList').innerHTML = tHtml; lastTargetsHtml = tHtml; }
 
   const nHtml = state.nodes.map(n => {
@@ -685,9 +674,9 @@ function renderPanels() {
   const lHtml = activeLinks.length ? activeLinks.map(l => `
     <div class="link-row ${l.key === selectedLinkKey ? 'selected' : ''}" onclick="selectLink('${l.key}')">
       <div><b>${l.key}</b> <span class="pill">${l.class}</span></div>
-      <div class="muted">Est=${l.static_shift} Din=${l.dynamic_delta} · ${l.rssi}dBm · ${l.fs_hz}Hz</div>
+      <div class="muted">Est=${l.static_shift} Dyn=${l.dynamic_delta} · ${l.rssi}dBm · ${l.fs_hz}Hz</div>
     </div>
-  `).join('') : '<div class="muted">Esperando enlaces CSI activos...</div>';
+  `).join('') : '<div class="muted">Waiting for active CSI links...</div>';
   if (lHtml !== lastLinksHtml) { document.getElementById('linksList').innerHTML = lHtml; lastLinksHtml = lHtml; }
 
   const bHtml = state.ble.map(b => {
@@ -698,9 +687,9 @@ function renderPanels() {
       <td>${b.vendor}</td>
       <td class="muted">${rssis}</td>
       <td>${b.dist_m != null ? b.dist_m + 'm' : '-'}</td>
-      <td><button onclick="tagBle('${b.mac}','${b.name || ''}','${b.kind || 'person'}')">${b.known ? 'Editar' : 'Etiquetar'}</button></td>
+      <td><button onclick="tagBle('${b.mac}','${b.name || ''}','${b.kind || 'person'}')">${b.known ? 'Edit' : 'Tag'}</button></td>
     </tr>`;
-  }).join('') || '<tr><td colspan="5" class="muted">Sin dispositivos BLE aún...</td></tr>';
+  }).join('') || '<tr><td colspan="5" class="muted">No BLE devices seen yet...</td></tr>';
   if (bHtml !== lastBleHtml) { document.getElementById('bleBody').innerHTML = bHtml; lastBleHtml = bHtml; }
 
   // ML trainer panel
@@ -710,23 +699,23 @@ function renderPanels() {
     const isRec = ml.recording === key;
     const cnt = counts[key] || 0;
     return `<div class="ml-btn ${isRec ? 'rec' : ''}">
-      <div><b>${name}</b><br><span class="muted">${cnt} muestras</span></div>
-      <button onclick="${isRec ? 'stopMlRec()' : `startMlRec('${key}')`}">${isRec ? `Parar (${ml.recording_remaining_s}s)` : 'Grabar 15s'}</button>
+      <div><b>${name}</b><br><span class="muted">${cnt} samples</span></div>
+      <button onclick="${isRec ? 'stopMlRec()' : `startMlRec('${key}')`}">${isRec ? `Stop (${ml.recording_remaining_s}s)` : 'Record 15s'}</button>
     </div>`;
   }).join('');
   if (mHtml !== lastMlHtml) { document.getElementById('mlButtons').innerHTML = mHtml; lastMlHtml = mHtml; }
 
   const mlSt = document.getElementById('mlStatus');
   if (ml.recording) {
-    mlSt.textContent = `🔴 Grabando "${labels[ml.recording]}" (${ml.recording_remaining_s}s restantes, +${ml.recording_added} muestras)...`;
+    mlSt.textContent = `🔴 Recording "${labels[ml.recording]}" (${ml.recording_remaining_s}s left, +${ml.recording_added} samples)...`;
   } else if (ml.trained) {
-    mlSt.textContent = `✅ Modelo entrenado (${ml.classes.length} clases · precisión CV: ${ml.accuracy != null ? Math.round(ml.accuracy * 100) + '%' : 'OK'})`;
+    mlSt.textContent = `✅ Model trained (${ml.classes.length} classes · CV accuracy: ${ml.accuracy != null ? Math.round(ml.accuracy * 100) + '%' : 'OK'})`;
   } else {
-    mlSt.textContent = 'Graba 15 s de al menos 2 escenas y pulsa "Entrenar modelo ML"';
+    mlSt.textContent = 'Record 15 s of at least 2 scenes and click "Train ML Model"';
   }
   const probs = ml.probs || {};
   document.getElementById('mlProbs').textContent = Object.keys(probs).length
-    ? 'Probabilidades en vivo: ' + Object.entries(probs).map(([k, v]) => `${labels[k] || k}: ${Math.round(v * 100)}%`).join(' · ')
+    ? 'Live probabilities: ' + Object.entries(probs).map(([k, v]) => `${labels[k] || k}: ${Math.round(v * 100)}%`).join(' · ')
     : '';
 }
 
@@ -739,19 +728,19 @@ window.stopMlRec = async () => { await fetch('/api/ml/stop', { method: 'POST' })
 document.getElementById('btnMlTrain').onclick = async () => {
   const r = await fetch('/api/ml/train', { method: 'POST' });
   const d = await r.json();
-  alert(d.ok ? `¡Modelo entrenado con ${d.samples} muestras! Precisión estimada: ${d.accuracy != null ? Math.round(d.accuracy * 100) + '%' : 'OK'}` : (d.error || 'Error entrenando'));
+  alert(d.ok ? `Model trained with ${d.samples} samples! Estimated accuracy: ${d.accuracy != null ? Math.round(d.accuracy * 100) + '%' : 'OK'}` : (d.error || 'Training error'));
 };
 document.getElementById('btnMlClear').onclick = async () => {
-  if (!confirm('¿Borrar todas las muestras y el modelo ML entrenado?')) return;
+  if (!confirm('Clear all recorded samples and the trained ML model?')) return;
   await fetch('/api/ml/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) });
 };
 
 window.tagBle = async (mac, oldName, oldKind) => {
-  const name = prompt(`Nombre para ${mac} (vacío para quitar):`, oldName);
+  const name = prompt(`Label for ${mac} (leave empty to remove):`, oldName);
   if (name === null) return;
   let kind = oldKind || 'person';
   if (name.trim()) {
-    const isPet = confirm('¿Este dispositivo BLE es de una MASCOTA (collar/baliza)?\nAceptar = Mascota | Cancelar = Persona');
+    const isPet = confirm('Is this BLE device a PET (collar / tracker)?\nOK = Pet | Cancel = Person');
     kind = isPet ? 'pet' : 'person';
   }
   await fetch('/api/ble/tag', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mac, name, kind }) });
@@ -762,9 +751,9 @@ function setMode(m) {
   ['modeNodes', 'modeWalls', 'modeScan'].forEach(id => document.getElementById(id).classList.remove('active'));
   document.getElementById(m === 'nodes' ? 'modeNodes' : (m === 'walls' ? 'modeWalls' : 'modeScan')).classList.add('active');
   document.getElementById('mapHint').textContent =
-    m === 'nodes' ? 'Arrastra N0..N3 a su posición real en la vivienda' :
-    m === 'walls' ? 'Haz clic y arrastra sobre el mapa para dibujar paredes' :
-    'Haz clic donde estés con el ESP32-C3 Mini para medir atenuación de obstáculos/paredes';
+    m === 'nodes' ? 'Drag N0..N3 to their real coordinates in your home' :
+    m === 'walls' ? 'Click and drag on the map to draw walls' :
+    'Click your position with the ESP32-C3 Mini to measure RF obstacle/wall attenuation';
 }
 document.getElementById('modeNodes').onclick = () => setMode('nodes');
 document.getElementById('modeWalls').onclick = () => setMode('walls');
@@ -776,7 +765,7 @@ const rngHeatSens = document.getElementById('rngHeatSens');
 const lblHeatSens = document.getElementById('lblHeatSens');
 function updateHeatSensLabel() {
   const v = Number(rngHeatSens.value);
-  lblHeatSens.textContent = v <= 0.30 ? 'Baja' : (v <= 0.54 ? 'Media' : 'Alta');
+  lblHeatSens.textContent = v <= 0.30 ? 'Low' : (v <= 0.54 ? 'Medium' : 'High');
 }
 rngHeatSens.addEventListener('input', () => { updateHeatSensLabel(); drawMap(); });
 updateHeatSensLabel();
@@ -869,27 +858,11 @@ document.getElementById('btnAutoLayout').onclick = async () => {
   const d = await r.json();
   if (d.ok) {
     const summary = Object.entries(d.distances_m || {}).map(([k, v]) => `${k}≈${v}m`).join(' · ');
-    document.getElementById('mapHint').textContent = 'Auto-ubicado por RSSI: ' + summary;
+    document.getElementById('mapHint').textContent = 'Auto-positioned by RSSI: ' + summary;
   } else {
-    alert(d.reason || 'Aún no hay enlaces suficientes.');
+    alert(d.reason || 'Not enough active links yet.');
   }
 };
-
-function saveSettings() {
-  fetch('/api/floorplan', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      settings: {
-        motion_threshold: Number(document.getElementById('rngThresh').value),
-        pet_sensitivity: Number(document.getElementById('rngPet').value),
-      }
-    })
-  });
-}
-document.getElementById('rngThresh').oninput = e => { document.getElementById('lblThresh').textContent = e.target.value; };
-document.getElementById('rngThresh').onchange = saveSettings;
-document.getElementById('rngPet').oninput = e => { document.getElementById('lblPet').textContent = e.target.value; };
-document.getElementById('rngPet').onchange = saveSettings;
 
 document.getElementById('selSim').onchange = async (e) => {
   const v = e.target.value;
