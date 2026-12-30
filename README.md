@@ -1,5 +1,7 @@
 # ESP32-CSI Mesh + BLE: 2D RF Tomography & Presence Radar
 
+![ESP32-CSI 2D RF Tomography & Motion Tracking Radar](docs/radar_demo.gif)
+
 An experimental **device-free indoor radar** that uses the **2.4 GHz Wi-Fi radio waves** of three inexpensive ESP32 boards (2× **ESP32-S3 DevKitC-1** + 1× **ESP32-C3 Mini**) and your existing Wi-Fi router to detect **human movement, stationary presence, and real-time 2D motion tracking**—with no cameras, no wearables, and no dedicated radar hardware.
 
 ### What It Tries to Do
