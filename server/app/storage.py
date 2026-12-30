@@ -29,8 +29,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         {"x1": 0.3, "y1": 7.2, "x2": 0.3, "y2": 0.3, "material": "exterior"},
     ],
     "zones": [
-        {"name": "Living Room", "x1": 0.3, "y1": 0.3, "x2": 5.2, "y2": 7.2},
-        {"name": "Hallway / Bedroom", "x1": 5.2, "y1": 0.3, "x2": 9.7, "y2": 7.2},
+        {"name": "Zona 1", "x1": 0.3, "y1": 0.3, "x2": 5.0, "y2": 3.75},
+        {"name": "Zona 2", "x1": 5.0, "y1": 0.3, "x2": 9.7, "y2": 3.75},
+        {"name": "Zona 3", "x1": 0.3, "y1": 3.75, "x2": 5.0, "y2": 7.2},
+        {"name": "Zona 4", "x1": 5.0, "y1": 3.75, "x2": 9.7, "y2": 7.2},
     ],
     "attenuation_points": [],
     "known_ble": {},

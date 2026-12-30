@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>ESP32-CSI Mesh + BLE · 2D RF Tomography & ML</title>
+<title>ESP32-CSI Mesh + BLE · 2D RF Tomography</title>
 <style>
   :root {
     --bg:#060a13; --panel:#0d1526; --panel2:#09101f; --border:#1c2b4a;
@@ -18,7 +18,6 @@
   .badge { font-size:.78rem; padding:5px 12px; border-radius:999px; border:1px solid var(--border); background:#13203b; font-weight:600; }
   .badge.PERSON_MOVING { background:rgba(239,68,68,.2); color:#fca5a5; border-color:var(--bad); }
   .badge.PERSON_STILL { background:rgba(168,85,247,.22); color:#d8b4fe; border-color:var(--purple); }
-  .badge.PET { background:rgba(245,158,11,.22); color:#fcd34d; border-color:var(--warn); }
   .badge.RF_INTERFERENCE { background:rgba(239,68,68,.35); color:#fecaca; border-color:#ef4444; }
   .badge.FAN_NOISE { background:rgba(56,189,248,.16); color:#7dd3fc; border-color:var(--accent); }
   .badge.EMPTY { background:rgba(34,197,94,.14); color:#86efac; border-color:var(--ok); }
@@ -59,7 +58,6 @@
   .dot.off { background:#475569; }
   .dot.PERSON_MOVING { background:#ef4444; box-shadow:0 0 8px #ef4444; }
   .dot.PERSON_STILL { background:#a855f7; box-shadow:0 0 8px #a855f7; }
-  .dot.PET { background:#f59e0b; box-shadow:0 0 8px #f59e0b; }
   table { width:100%; border-collapse:collapse; font-size:.77rem; }
   th, td { text-align:left; padding:5px 7px; border-bottom:1px solid #16223c; }
   th { color:var(--muted); font-weight:600; font-size:.69rem; text-transform:uppercase; }
@@ -80,7 +78,7 @@
 <div class="wrap">
   <header>
     <h1>
-      <span>ESP32-CSI Mesh + BLE · 2D RF Tomography &amp; ML</span>
+      <span>ESP32-CSI Mesh + BLE · 2D RF Tomography</span>
       <span class="badge EMPTY" id="globalBadge">Connecting...</span>
     </h1>
     <div class="controls">
@@ -99,7 +97,6 @@
   <div class="kpis">
     <div class="card"><div class="lbl">People Moving</div><div class="val" id="kpiMov" style="color:#fca5a5">0</div></div>
     <div class="card"><div class="lbl">People Still / Breath</div><div class="val" id="kpiStill" style="color:#d8b4fe">0</div></div>
-    <div class="card"><div class="lbl">ML Prediction</div><div class="val" id="kpiMl" style="font-size:.95rem;color:#7dd3fc">Untrained</div></div>
     <div class="card"><div class="lbl">Breathing / Links</div><div class="val" id="kpiMesh">- / 0</div></div>
     <div class="card"><div class="lbl">BLE / UDP RX</div><div class="val" id="kpiBleUdp">0 / 0</div></div>
   </div>
@@ -115,9 +112,7 @@
         <button id="modeNodes" class="active">Move Nodes</button>
         <button id="btnAutoLayout" class="primary">Auto-Layout (RSSI)</button>
         <button id="modeWalls">Draw Walls</button>
-        <button id="modeScan">Obstacle Scanner</button>
         <button id="btnUndoWall">Undo Wall</button>
-        <button id="btnClearScan" class="danger">Clear Scanner</button>
         <button id="btnClearTraffic" class="danger">Clear 24h</button>
       </div>
       <div class="toolbar">
@@ -125,7 +120,6 @@
         <label><input type="checkbox" id="chkHeat" checked> RTI Heatmap</label>
         <label><input type="checkbox" id="chkLinks" checked> Fresnel Links</label>
         <label><input type="checkbox" id="chkTraffic"> 24h Traffic</label>
-        <label><input type="checkbox" id="chkAtten" checked> RF Obstacles</label>
         <label><input type="checkbox" id="chkBle" checked> BLE 2D</label>
         <span style="display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:8px;border:1px solid var(--border);background:var(--panel2);color:var(--text)">
           Visual Sensitivity: <b id="lblHeatSens">Medium</b>
@@ -144,7 +138,6 @@
         <input id="inW" type="number" step="0.5" min="3" max="30" style="width:65px"> ×
         <input id="inH" type="number" step="0.5" min="3" max="30" style="width:65px">
         <button id="btnSaveRoom">Apply</button>
-        <span class="muted" id="scanInfo"></span>
       </div>
     </div>
 
@@ -182,20 +175,6 @@
         </div>
       </div>
     </div>
-  </div>
-
-  <!-- TRAINABLE LOCAL ML CLASSIFIER -->
-  <div class="panel" style="margin-bottom:14px">
-    <div class="panel-hdr">
-      <div class="panel-title">Trainable ML Scene Classifier (RandomForest)</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-        <span class="muted" id="mlStatus">Record 15 s of at least 2 scenes and click Train Model</span>
-        <button class="ok" id="btnMlTrain">Train ML Model</button>
-        <button class="danger" id="btnMlClear">Clear Dataset</button>
-      </div>
-    </div>
-    <div class="ml-grid" id="mlButtons"></div>
-    <div class="muted" id="mlProbs"></div>
   </div>
 
   <!-- OFDM SUBCARRIERS + FFT SPECTRUM -->
@@ -379,22 +358,6 @@ function drawMap() {
     }
   }
 
-  // Capa Obstáculos RF
-  if (document.getElementById('chkAtten').checked && state.attenuation_grid) {
-    const grid = state.attenuation_grid;
-    const gh = grid.length, gw = grid[0].length;
-    const cw = (x1 - x0) / gw, ch = (y1 - y0) / gh;
-    for (let r = 0; r < gh; r++) {
-      for (let c = 0; c < gw; c++) {
-        const val = grid[r][c];
-        if (val > 0.15) {
-          mapCtx.fillStyle = `rgba(168,85,247,${(val * 0.42).toFixed(2)})`;
-          mapCtx.fillRect(x0 + c * cw, y0 + r * ch, cw + 0.6, ch + 0.6);
-        }
-      }
-    }
-  }
-
   // Capa Heatmap RTI en vivo (suavizado GPU + filtro de sensibilidad visual)
   const motionOnly = document.getElementById('chkMotionOnly').checked;
   const heatSens = Number(document.getElementById('rngHeatSens').value || 0.57);
@@ -415,10 +378,23 @@ function drawMap() {
   if (drawWallStart && drawWallCurr) {
     const [wx1, wy1] = tf.toPx(drawWallStart[0], drawWallStart[1]);
     const [wx2, wy2] = tf.toPx(drawWallCurr[0], drawWallCurr[1]);
+    const wLen = Math.hypot(drawWallCurr[0] - drawWallStart[0], drawWallCurr[1] - drawWallStart[1]);
     mapCtx.strokeStyle = '#38bdf8';
-    mapCtx.setLineDash([6, 4]);
+    mapCtx.lineWidth = 4;
+    mapCtx.setLineDash([8, 5]);
     mapCtx.beginPath(); mapCtx.moveTo(wx1, wy1); mapCtx.lineTo(wx2, wy2); mapCtx.stroke();
     mapCtx.setLineDash([]);
+    mapCtx.fillStyle = '#38bdf8';
+    mapCtx.beginPath(); mapCtx.arc(wx1, wy1, 5, 0, Math.PI * 2); mapCtx.fill();
+    mapCtx.beginPath(); mapCtx.arc(wx2, wy2, 5, 0, Math.PI * 2); mapCtx.fill();
+    const mx = (wx1 + wx2) * 0.5, my = (wy1 + wy2) * 0.5 - 10;
+    mapCtx.fillStyle = 'rgba(7,11,20,0.9)';
+    mapCtx.fillRect(mx - 24, my - 11, 48, 17);
+    mapCtx.fillStyle = '#bae6fd';
+    mapCtx.font = 'bold 11px system-ui,sans-serif';
+    mapCtx.textAlign = 'center';
+    mapCtx.fillText(`${wLen.toFixed(1)} m`, mx, my + 2);
+    mapCtx.textAlign = 'left';
   }
 
   const nodeMap = {};
@@ -671,16 +647,10 @@ function renderPanels() {
   document.getElementById('kpiMov').textContent = c.people_moving;
   document.getElementById('kpiStill').textContent = c.people_still;
 
-  const ml = state.ml || {};
-  document.getElementById('kpiMl').textContent = ml.trained
-    ? `${ml.prediction_text || '-'} (${Math.round((ml.confidence || 0) * 100)}%)`
-    : 'Untrained';
-
   const activeLinks = state.links.filter(l => l.active);
   const brTxt = g.breath_rpm > 0 ? `${g.breath_rpm} rpm` : '-';
   document.getElementById('kpiMesh').textContent = `${brTxt} / ${activeLinks.length} RF`;
   document.getElementById('kpiBleUdp').textContent = `${state.ble.length} / ${state.udp_rx_total}`;
-  document.getElementById('scanInfo').textContent = `RF Points: ${(state.attenuation_points || []).length}`;
 
   if (!roomInitDone) {
     document.getElementById('inW').value = state.room.width_m;
@@ -743,52 +713,9 @@ function renderPanels() {
     </tr>`;
   }).join('') || '<tr><td colspan="5" class="muted">No BLE devices seen yet...</td></tr>';
   if (bHtml !== lastBleHtml) { document.getElementById('bleBody').innerHTML = bHtml; lastBleHtml = bHtml; }
-
-  // ML trainer panel
-  const labels = ml.labels || {};
-  const counts = ml.sample_counts || {};
-  const sess = ml.sessions_per_class || {};
-  const mHtml = Object.entries(labels).map(([key, name]) => {
-    const isRec = ml.recording === key;
-    const cnt = counts[key] || 0;
-    const ns = sess[key] || 0;
-    return `<div class="ml-btn ${isRec ? 'rec' : ''}">
-      <div><b>${name}</b><br><span class="muted">${cnt} samples${ns ? ` · ${ns} sess` : ''}</span></div>
-      <button onclick="${isRec ? 'stopMlRec()' : `startMlRec('${key}')`}">${isRec ? `Stop (${ml.recording_remaining_s}s)` : 'Record 15s'}</button>
-    </div>`;
-  }).join('');
-  if (mHtml !== lastMlHtml) { document.getElementById('mlButtons').innerHTML = mHtml; lastMlHtml = mHtml; }
-
-  const mlSt = document.getElementById('mlStatus');
-  if (ml.recording) {
-    mlSt.textContent = `🔴 Recording "${labels[ml.recording]}" (${ml.recording_remaining_s}s left, +${ml.recording_added} samples)...`;
-  } else if (ml.trained) {
-    const mInfo = [ml.model_name, ml.cv_mode].filter(Boolean).join(' · ');
-    mlSt.textContent = `✅ Model trained (${ml.classes.length} classes · CV: ${ml.accuracy != null ? Math.round(ml.accuracy * 100) + '%' : 'N/A'}${mInfo ? ' · ' + mInfo : ''})`;
-  } else {
-    mlSt.textContent = 'Record 15 s (ideally 2+ sessions) of at least 2 scenes and click "Train ML Model"';
-  }
-  const probs = ml.probs || {};
-  document.getElementById('mlProbs').textContent = Object.keys(probs).length
-    ? 'Live probabilities: ' + Object.entries(probs).map(([k, v]) => `${labels[k] || k}: ${Math.round(v * 100)}%`).join(' · ')
-    : '';
 }
 
 window.selectLink = (k) => { selectedLinkKey = k; lastLinksHtml = ''; renderPanels(); };
-window.startMlRec = async (label) => {
-  await fetch('/api/ml/record', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ label, duration_s: 15 }) });
-};
-window.stopMlRec = async () => { await fetch('/api/ml/stop', { method: 'POST' }); };
-
-document.getElementById('btnMlTrain').onclick = async () => {
-  const r = await fetch('/api/ml/train', { method: 'POST' });
-  const d = await r.json();
-  alert(d.ok ? `Model trained with ${d.samples} samples! Estimated accuracy: ${d.accuracy != null ? Math.round(d.accuracy * 100) + '%' : 'OK'}` : (d.error || 'Training error'));
-};
-document.getElementById('btnMlClear').onclick = async () => {
-  if (!confirm('Clear all recorded samples and the trained ML model?')) return;
-  await fetch('/api/ml/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) });
-};
 
 window.tagBle = async (mac, oldName, oldKind) => {
   const name = prompt(`Label for ${mac} (leave empty to remove):`, oldName);
@@ -802,17 +729,15 @@ window.tagBle = async (mac, oldName, oldKind) => {
 
 function setMode(m) {
   mode = m;
-  ['modeNodes', 'modeWalls', 'modeScan'].forEach(id => document.getElementById(id).classList.remove('active'));
-  document.getElementById(m === 'nodes' ? 'modeNodes' : (m === 'walls' ? 'modeWalls' : 'modeScan')).classList.add('active');
+  ['modeNodes', 'modeWalls'].forEach(id => document.getElementById(id).classList.remove('active'));
+  document.getElementById(m === 'nodes' ? 'modeNodes' : 'modeWalls').classList.add('active');
   document.getElementById('mapHint').textContent =
     m === 'nodes' ? 'Drag N0..N3 to their real coordinates in your home' :
-    m === 'walls' ? 'Click and drag on the map to draw walls' :
-    'Click your position with the ESP32-C3 Mini to measure RF obstacle/wall attenuation';
+    'Drag or click-move-click on the map to draw walls (Esc to cancel)';
 }
 document.getElementById('modeNodes').onclick = () => setMode('nodes');
 document.getElementById('modeWalls').onclick = () => setMode('walls');
-document.getElementById('modeScan').onclick = () => setMode('scan');
-['chkMotionOnly', 'chkHeat', 'chkLinks', 'chkTraffic', 'chkAtten', 'chkBle'].forEach(id => {
+['chkMotionOnly', 'chkHeat', 'chkLinks', 'chkTraffic', 'chkBle'].forEach(id => {
   document.getElementById(id).addEventListener('change', () => drawMap());
 });
 const rngHeatSens = document.getElementById('rngHeatSens');
@@ -827,6 +752,36 @@ updateHeatSensLabel();
 function canvasCoords(ev) {
   const r = mapCv.getBoundingClientRect();
   return [ev.clientX - r.left, ev.clientY - r.top];
+}
+
+function clampSnapWall(start, xm, ym) {
+  const rw = state.room.width_m, rh = state.room.height_m;
+  let x = Math.max(0, Math.min(rw, xm));
+  let y = Math.max(0, Math.min(rh, ym));
+  if (start) {
+    const dx = Math.abs(x - start[0]), dy = Math.abs(y - start[1]);
+    if (dy < 0.25 && dx > 0.3) y = start[1]; // Snap horizontal
+    if (dx < 0.25 && dy > 0.3) x = start[0]; // Snap vertical
+  }
+  return [Number(x.toFixed(2)), Number(y.toFixed(2))];
+}
+
+async function commitWall(p1, p2) {
+  if (!p1 || !p2) return;
+  if (Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) <= 0.25) return;
+  const newWall = { x1: p1[0], y1: p1[1], x2: p2[0], y2: p2[1], material: 'interior' };
+  if (!Array.isArray(state.walls)) state.walls = [];
+  state.walls = [...state.walls, newWall];
+  drawMap();
+  try {
+    await fetch('/api/floorplan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ walls: state.walls })
+    });
+  } catch (err) {
+    console.error('Failed saving wall:', err);
+  }
 }
 
 mapCv.addEventListener('pointerdown', async (ev) => {
@@ -846,14 +801,18 @@ mapCv.addEventListener('pointerdown', async (ev) => {
       }
     }
   } else if (mode === 'walls') {
-    drawWallStart = [Number(xm.toFixed(2)), Number(ym.toFixed(2))];
-    drawWallCurr = drawWallStart;
-    try { mapCv.setPointerCapture(ev.pointerId); } catch (_) {}
-  } else if (mode === 'scan') {
-    await fetch('/api/attenuation/capture', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ x: xm, y: ym, scanner_node: 3 })
-    });
+    const pt = clampSnapWall(drawWallStart, xm, ym);
+    if (drawWallStart && Math.hypot(pt[0] - drawWallStart[0], pt[1] - drawWallStart[1]) > 0.25) {
+      // Second click completes the wall (click-move-click mode)
+      const p1 = drawWallStart;
+      drawWallStart = drawWallCurr = null;
+      await commitWall(p1, pt);
+    } else {
+      drawWallStart = pt;
+      drawWallCurr = pt;
+      try { mapCv.setPointerCapture(ev.pointerId); } catch (_) {}
+      drawMap();
+    }
   }
 });
 
@@ -868,7 +827,8 @@ mapCv.addEventListener('pointermove', (ev) => {
     const n = state.nodes.find(x => x.id === dragNodeId);
     if (n) { n.x = dragX; n.y = dragY; drawMap(); }
   } else if (drawWallStart) {
-    drawWallCurr = [Number(xm.toFixed(2)), Number(ym.toFixed(2))]; drawMap();
+    drawWallCurr = clampSnapWall(drawWallStart, xm, ym);
+    drawMap();
   }
 });
 
@@ -886,10 +846,25 @@ mapCv.addEventListener('pointerup', async (ev) => {
     await fetch('/api/floorplan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
   } else if (drawWallStart && drawWallCurr) {
     if (Math.hypot(drawWallCurr[0] - drawWallStart[0], drawWallCurr[1] - drawWallStart[1]) > 0.25) {
-      const walls = [...state.walls, { x1: drawWallStart[0], y1: drawWallStart[1], x2: drawWallCurr[0], y2: drawWallCurr[1], material: 'interior' }];
-      await fetch('/api/floorplan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ walls }) });
+      // Drag-to-draw finished
+      const p1 = drawWallStart, p2 = drawWallCurr;
+      drawWallStart = drawWallCurr = null;
+      await commitWall(p1, p2);
     }
+    // If tiny movement, keep drawWallStart active for click-move-click!
+  }
+});
+
+mapCv.addEventListener('pointercancel', () => {
+  dragNodeId = null;
+  drawWallStart = drawWallCurr = null;
+  drawMap();
+});
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && drawWallStart) {
     drawWallStart = drawWallCurr = null;
+    drawMap();
   }
 });
 
@@ -897,7 +872,6 @@ document.getElementById('btnUndoWall').onclick = async () => {
   if (!state || !state.walls.length) return;
   await fetch('/api/floorplan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ walls: state.walls.slice(0, -1) }) });
 };
-document.getElementById('btnClearScan').onclick = () => fetch('/api/attenuation/clear', { method: 'POST' });
 document.getElementById('btnClearTraffic').onclick = () => fetch('/api/traffic/clear', { method: 'POST' });
 document.getElementById('btnSaveRoom').onclick = async () => {
   const width_m = Number(document.getElementById('inW').value);
