@@ -1,64 +1,134 @@
 # ESP32-CSI Mesh + BLE: 2D RF Tomography & Presence Radar
 
-A multi-node **Wi-Fi Channel State Information (CSI)** + **Bluetooth Low Energy (BLE)** sensing platform built for a 3-node ESP32 mesh (2× **ESP32-S3 DevKitC** + 1× **ESP32-C3 Mini**) paired with a real-time **Dockerized RF Tomography & Signal Processing Server**.
+A multi-node **Wi-Fi Channel State Information (CSI)** + **Bluetooth Low Energy (BLE)** sensing platform built for a 3-node ESP32 mesh (2× **ESP32-S3 DevKitC-1** + 1× **ESP32-C3 Mini**) paired with a real-time **Dockerized RF Tomography & Signal Processing Server**.
 
-It transforms three inexpensive ESP32 boards into a device-free indoor radar capable of:
-- **Full 9-Link / 6-Edge Quadrilateral 2D Radio Tomographic Imaging (RTI)** with cached Fresnel weight matrices, SNR-weighted edge fusion, **iterative CLEAN edge-deconvolution** (eliminates opposite-endpoint double counting), and a **2D Constant-Velocity Kalman Filter** with corridor handover and birth hysteresis
-- **Spectral FFT + Trainable Machine Learning (`RandomForest`) Classifier**: record 15-second labeled scenes right from the dashboard (`Empty room`, `1 Person still`, `Person walking`, `Multiple people`, `Pet (cat / dog)`, `Microwave`) to train a model tailored to your home's exact RF walls and occupants
-- **Seated-Aware Presence, Bidirectional Pet Detection & Rigid-Shift Auto-Healer**: separates calm seated people (with breathing rate in RPM) from walking motion, detects low-mass bidirectional pet crossings, and gradually absorbs non-breathing static objects (moved chairs, water buckets, opened doors, or bumped antennas) into the background
-- **GPU-Smoothed Motion-Only Radar Dashboard**: responsive English web UI with smooth thermal glow, live visual sensitivity slider, bidirectional Fresnel link indicators, and **multi-node BLE 2D trilateration with rotating-MAC (Apple Continuity) spatial clustering**
-- **Smart Quiet Calibration & Persistent Baselines**: waits for stillness automatically before locking and persisting per-link noise floors (`data/baseline.json`) across restarts
-- **2.4 GHz RF Interference (Microwave) Guard**: detects sustained simultaneous broadband phase-jitter & dynamic spikes across the mesh and pauses tracking to prevent phantom targets
-- **24-Hour Accumulated Traffic Heatmap & RF Wall Attenuation Scanner**: visualize daily indoor activity patterns or walk with the ESP32-C3 Mini to map excess wall path-loss (dB)
-- **Full Wireless OTA Updates** across all 3 nodes (ArduinoOTA + Web OTA on Master, plus ESP-NOW on-demand OTA wake-up for Satellites)
+It transforms three inexpensive ESP32 boards + your existing Wi-Fi router into a device-free indoor radar capable of presence detection, respiration monitoring, pet tracking, BLE trilateration, and Home Assistant integration.
 
 ---
 
-## Architecture
+## Current Project Status
 
-```
-                     Wi-Fi CSI + ESP-NOW TDMA Mesh (25 Hz)
-  ┌─────────────────────────┐                   ┌─────────────────────────┐
-  │  Node 2: ESP32-S3       │◄─── Link 2↔3 ────►│  Node 3: ESP32-C3 Mini  │
-  │  Satellite (CSI + BLE)  │                   │  Satellite + RF Scanner │
-  └───────────▲─────────────┘                   └─────────────▲───────────┘
-              │                                               │
-           Link 1↔2                                        Link 1↔3
-              │                                               │
-              └──────────────►┌──────────────────┐◄───────────┘
-                              │ Node 1: ESP32-S3 │◄── Link 0→1 (Router Ping)
-                              │ Master + Bridge  │
-                              │ + Local Web/OTA  │
-                              └────────┬─────────┘
-                                       │ Binary UDP (Port 5555)
-                                       ▼
-                     ┌────────────────────────────────────┐
-                     │  Docker Server (FastAPI + NumPy)   │
-                     │  • 2D Fresnel RTI Heatmap          │
-                     │  • FFT Breathing / Walk / Pet      │
-                     │  • BLE Multi-Node Trilateration    │
-                     │  • Wall Attenuation RF Mapper      │
-                     │  • WebSocket Dashboard (:8095)     │
-                     │  • Optional MQTT → Home Assistant  │
-                     └────────────────────────────────────┘
-```
-
-### How the Mesh Works
-1. **TDMA Synchronized ESP-NOW Pulses (`25 Hz`):** Every `40 ms`, **Node 1 (Master)** broadcasts a compact ESP-NOW beacon. Node 2 replies in slot `+12 ms`, and Node 3 replies in slot `+24 ms`.
-2. **Every Packet Is a Radar Pulse:** Because ESP-NOW frames are received directly by the Wi-Fi baseband with promiscuous MGMT+DATA CSI enabled, every transmitted beacon or report triggers the hardware CSI callback (`wifi_csi_info_t`) on the other two nodes—measuring 32 active OFDM subcarrier amplitudes, RSSI, multipath spread, and differential phase jitter.
-3. **Zero-Config Channel Lock on Satellites:** Satellites automatically hop channels `1–13` whenever the Master beacon is absent and lock onto the Master's active Wi-Fi channel automatically.
-4. **Coexistence-Safe Staggered BLE Scanning:** Using **NimBLE-Arduino**, each node runs short passive BLE scans (`320 ms` every `4.5 s`), staggered by `NODE_ID` so at least two nodes remain dedicated to CSI at all times.
+| Component | Status | Notes |
+| :--- | :--- | :--- |
+| **Firmware (`esp32s3_master`, `esp32s3_node2`, `esp32c3_node3`)** | ✅ **Implemented & Built** | Unified Arduino/ESP-IDF codebase (`src/main.cpp`) with `min_spiffs.csv` dual-OTA partitions (`2 × 1.9 MB`). |
+| **TDMA 9-Link CSI Mesh (`25 Hz`)** | ✅ **Active in Firmware** | `40 ms` TDMA cycle (`+12 ms` Node 2, `+24 ms` Node 3) + `45 ms` router ping (`0→1`) + passive router BSSID capture (`0→2`, `0→3`). |
+| **Staggered BLE Scanner (`NimBLE`)** | ✅ **Active in Firmware** | `320 ms` passive scan every `4.5 s`, staggered by `NODE_ID`, with Apple Continuity rotating-MAC clustering on server. |
+| **Wireless OTA (Master + Satellites)** | ✅ **Implemented** | ArduinoOTA + Web OTA on Master (`:80`), plus ESP-NOW `MSG_ENTER_OTA` wake-up with `180 s` auto-return timeout on satellites. |
+| **Docker Tomography Server (`:8095` / `:5555/udp`)** | ✅ **Code Complete** | FastAPI + NumPy RTI, FFT, Kalman tracker, 42-feature `RandomForest` scene classifier, WebSocket UI, and Home Assistant MQTT/REST. |
+| **Calibrated Runtime Data (local)** | ✅ **9-Link Baseline Ready** | Local floorplan (4 nodes, 3 walls), 9-link baseline (`0→1..3`, `1↔2`, `1↔3`, `2↔3`), and labeled ML dataset verified in `server/data/` (gitignored). |
 
 ---
 
-## Hardware Requirements
+## Architecture & Interaction Diagrams
 
-| Role | Board | PlatformIO Environment | Responsibilities |
-| :--- | :--- | :--- | :--- |
-| **Node 1 (Master)** | ESP32-S3 DevKitC | `esp32s3_master` | Wi-Fi STA + Fallback AP, TDMA beacon, Router CSI ping (`0→1`), UDP bridge, Web Config & OTA manager |
-| **Node 2 (Satellite)** | ESP32-S3 DevKitC | `esp32s3_node2` | ESP-NOW CSI (`1→2`, `3→2`), BLE scanner, on-demand OTA |
-| **Node 3 (Satellite / Scanner)** | ESP32-C3 Mini (SuperMini / DevKitM) | `esp32c3_node3` | ESP-NOW CSI (`1→3`, `2→3`), BLE scanner, portable RF obstacle scanner, on-demand OTA |
-| **Processing Server** | Any Linux / Docker host (Raspberry Pi, mini-PC, x86) | `docker-compose.yml` | UDP ingestion (`5555/udp`), NumPy RTI + FFT + BLE fusion, Web UI (`8095/tcp`) |
+### 1. System Topology (9 Directed RF Links + Docker Engine)
+
+```mermaid
+flowchart TB
+    R["📡 Wi-Fi Router<br/>Node 0 (BSSID)"]
+
+    subgraph MESH["Wi-Fi CSI + ESP-NOW TDMA Mesh (25 Hz / 40 ms)"]
+        direction LR
+        N2["🛰️ Node 2: ESP32-S3<br/>Satellite (CSI + BLE)"]
+        N1["🧠 Node 1: ESP32-S3<br/>Master + UDP Bridge + Web/OTA"]
+        N3["🛰️ Node 3: ESP32-C3 Mini<br/>Satellite + BLE + RF Scanner"]
+    end
+
+    R -- "Link 0→1 (Ping 45 ms)" --> N1
+    R -. "Link 0→2 (Passive BSSID)" .-> N2
+    R -. "Link 0→3 (Passive BSSID)" .-> N3
+    N1 <-- "Links 1↔2 (ESP-NOW)" --> N2
+    N1 <-- "Links 1↔3 (ESP-NOW)" --> N3
+    N2 <-- "Links 2↔3 (ESP-NOW)" --> N3
+
+    subgraph SERVER["🐳 Docker Server (FastAPI + NumPy)"]
+        direction TB
+        UDP["UDP Ingest :5555<br/>0x10 CSI · 0x11 BLE · 0x12 Heartbeat"]
+        ENG["Signal Engine<br/>Fresnel RTI · CLEAN · Kalman · FFT · RandomForest"]
+        UI["WebSocket Dashboard :8095<br/>2D Heatmap · ML Recorder · RF Wall Mapper"]
+        HA["Home Assistant Bridge<br/>MQTT Auto-Discovery & GET /api/ha"]
+        UDP --> ENG --> UI
+        ENG --> HA
+    end
+
+    N1 -- "Binary UDP :5555" --> UDP
+```
+
+### 2. TDMA `40 ms` Cycle & Binary Telemetry Flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as 📡 Router (N0)
+    participant N1 as 🧠 Node 1 Master (S3)
+    participant N2 as 🛰️ Node 2 (S3)
+    participant N3 as 🛰️ Node 3 (C3)
+    participant S as 🐳 Docker Server (:5555/udp)
+
+    Note over N1,N3: Every 40 ms (25 Hz) — Staggered slots avoid ESP-NOW collisions
+    N1->>N2: t=0 ms · MSG_BEACON (28 B, channel + router_bssid)
+    N1->>N3: t=0 ms · MSG_BEACON (triggers hardware CSI 1→2 & 1→3)
+
+    Note over N2: Slot +12 ms
+    N2-->>N1: MSG_PULSE_REPORT (160 B: links 0→2, 1→2, 3→2 + 4 BLE)
+    N2-->>N3: Triggers hardware CSI 2→3
+
+    Note over N3: Slot +24 ms
+    N3-->>N1: MSG_PULSE_REPORT (160 B: links 0→3, 1→3, 2→3 + 4 BLE)
+    N3-->>N2: Triggers hardware CSI 3→2
+
+    R-->>N1: Ping reply every 45 ms (CSI link 0→1)
+    N1->>S: UDP_CSI_LINK (58 B) · UDP_BLE_BATCH (106 B) · UDP_NODE_HEART (29 B)
+```
+
+### 3. Satellite State Machine & On-Demand OTA Wake-Up
+
+```mermaid
+stateDiagram-v2
+    [*] --> ChannelHop: Boot (ESP-NOW mode)
+    ChannelHop --> MeshCSI: Master beacon locked (ch 1-13)
+    MeshCSI --> ChannelHop: Beacon lost > 3000 ms (dwell 220 ms/ch)
+    MeshCSI --> BleWindow: Every 4500 ms (staggered by NODE_ID)
+    BleWindow --> MeshCSI: 320 ms passive NimBLE scan done
+    MeshCSI --> WifiOTA: MSG_ENTER_OTA or BOOT pin held
+    WifiOTA --> MeshCSI: Flash complete or 180 s timeout (auto-reboot)
+```
+
+---
+
+## Firmware Capabilities (`firmware/src/main.cpp`)
+
+- **Promiscuous Hardware CSI Capture (`wifi_csi_info_t`):** Extracts **32 uniformly sampled OFDM subcarrier amplitudes**, RSSI, noise floor, multipath spread (`amp_std_x10`), and differential phase jitter (`phase_jitter_x100`) on MGMT + DATA frames.
+- **Full 9-Link Mesh Coverage:**
+  - `0→1`: Active lightweight ICMP/gateway ping every `45 ms` on Master.
+  - `0→2`, `0→3`: Passive capture of Router BSSID frames by Satellites (shared inside `MSG_BEACON`).
+  - `1↔2`, `1↔3`, `2↔3`: Bidirectional peer-to-peer CSI from every TDMA `MSG_BEACON` and `MSG_PULSE_REPORT`.
+- **Compact Binary Protocol (`include/protocol.h`):** Fixed packed structs (`PROTO_MAGIC = 0xC51E`) fitting comfortably inside ESP-NOW's 250-byte frame limit (`28 B` beacon, `160 B` pulse report, `104 B` OTA trigger) and forwarded to Docker via `58 B` / `106 B` / `29 B` UDP datagrams.
+- **Coexistence-Safe BLE Scanning (`NimBLE-Arduino`):** Non-blocking passive BLE scans (`320 ms` every `4.5 s`), staggered by `NODE_ID` so at least two nodes remain dedicated to CSI at all times. Captures MAC, RSSI, address type, TX power, and Bluetooth SIG company ID.
+- **Master Local Web UI & NVS Configuration (`src/web_master.h`):** Built-in web portal on port `:80` (`http://esp32-csi-master.local`) backed by `Preferences` (NVS) for runtime Wi-Fi/server IP configuration, live node health, and 1-click satellite OTA wake-up.
+- **Dual-Mode Wireless OTA:** Master stays permanently reachable on Wi-Fi STA (`esp32-csi-master.local`); Satellites stay in pure ESP-NOW for CSI stability and join Wi-Fi STA (`esp32-csi-node2.local`, `esp32-csi-node3.local`) on demand for `180 s` when triggered via `MSG_ENTER_OTA` or the physical BOOT button (`GPIO0` on S3, `GPIO9` on C3).
+
+---
+
+## Server & Signal Processing Capabilities (`server/app/`)
+
+- **9-Link / 6-Edge 2D Radio Tomographic Imaging (RTI):** Cached Fresnel weight matrices, SNR-weighted edge fusion, **iterative CLEAN edge-deconvolution** (eliminates opposite-endpoint double counting), and a **2D Constant-Velocity Kalman Filter** with corridor handover and birth hysteresis.
+- **Spectral FFT + Trainable `RandomForest` Classifier (`ml_classifier.py`):** Record 15-second labeled scenes directly from the dashboard (`Empty room`, `1 Person still`, `Person walking`, `Multiple people`, `Pet (cat / dog)`, `Microwave`) using 42 RF/spectral features.
+- **Seated-Aware Presence, Pet Detection & Auto-Healer:** Separates calm seated people (with breathing rate in RPM) from walking motion, detects low-mass bidirectional pet crossings, and gradually absorbs static environment shifts (moved chairs, opened doors).
+- **2.4 GHz Interference (Microwave) Guard:** Detects sustained broadband phase-jitter spikes across the mesh and pauses tracking to prevent phantom targets.
+- **Multi-Node BLE 2D Trilateration:** Clusters rotating Apple Continuity MACs and tags known BLE beacons on the 2D floorplan.
+- **24-Hour Traffic Heatmap & Portable RF Wall Scanner:** Visualizes daily indoor activity patterns (`traffic_24h.json`) and lets you walk with Node 3 (ESP32-C3) to map excess wall path-loss (dB).
+
+---
+
+## Hardware & PlatformIO Environments
+
+| Role | Board | PlatformIO Env | Chip Code | Boot Pin | Responsibilities |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **Node 1 (Master)** | ESP32-S3 DevKitC-1 | `esp32s3_master` | `1` | `GPIO0` | Wi-Fi STA + Fallback AP, TDMA beacon, Router ping (`0→1`), UDP bridge, Web UI & OTA |
+| **Node 2 (Satellite)** | ESP32-S3 DevKitC-1 | `esp32s3_node2` | `1` | `GPIO0` | ESP-NOW CSI (`0→2`, `1→2`, `3→2`), BLE scanner, on-demand OTA |
+| **Node 3 (Satellite / Scanner)** | ESP32-C3 Mini | `esp32c3_node3` | `2` | `GPIO9` | ESP-NOW CSI (`0→3`, `1→3`, `2→3`), BLE scanner, portable RF scanner, on-demand OTA |
+| **Processing Server** | Linux / Docker host | `docker-compose.yml` | — | — | UDP ingest (`5555/udp`), RTI + FFT + ML + BLE fusion, WebSocket UI (`8095/tcp`) |
 
 ---
 
@@ -75,7 +145,7 @@ ESP32-CSI-MESH/
 │   ├── flash.sh                    # Dockerized PlatformIO build/upload/OTA helper
 │   ├── include/
 │   │   ├── config.h                # Timing, TDMA, BLE & channel parameters
-│   │   ├── protocol.h              # Packed binary ESP-NOW & UDP structs
+│   │   ├── protocol.h              # Packed binary ESP-NOW & UDP structs (0xC51E)
 │   │   └── secrets.example.h       # Template -> copy to secrets.h (gitignored)
 │   └── src/
 │       ├── main.cpp                # Unified Master + Satellite firmware
@@ -84,7 +154,7 @@ ESP32-CSI-MESH/
     ├── Dockerfile
     ├── requirements.txt
     └── app/
-        ├── main.py                 # FastAPI, WebSocket, UDP receiver & optional MQTT
+        ├── main.py                 # FastAPI, WebSocket, UDP receiver, REST & MQTT
         ├── engine.py               # Coverage-normalized RTI, FFT, Kalman & BLE fusion
         ├── ml_classifier.py        # 42-feature RandomForest live scene classifier
         ├── storage.py              # Floorplan, walls, baseline & 24h traffic persistence
@@ -96,12 +166,11 @@ ESP32-CSI-MESH/
 ## Quick Start
 
 ### 1. Configure Wi-Fi & Server Credentials
-Copy the template secrets file and edit your Wi-Fi SSID, password, and Docker host IP:
 ```bash
 cp firmware/include/secrets.example.h firmware/include/secrets.h
 # Edit firmware/include/secrets.h with your SSID, password, OTA password & Server IP
 ```
-*(Note: `firmware/include/secrets.h` is listed in `.gitignore` so credentials are never committed to GitHub.)*
+*(Note: `firmware/include/secrets.h` is gitignored so credentials are never committed.)*
 
 ### 2. Start the RF Tomography Server (Docker)
 ```bash
@@ -111,7 +180,6 @@ docker compose up -d --build
 - **UDP Telemetry Port:** `5555/udp`
 
 ### 3. Build & Flash the 3 ESP32 Nodes (First-Time USB Flash)
-Flash the boards one at a time in this order:
 ```bash
 cd firmware
 
@@ -129,47 +197,34 @@ cd firmware
 ```
 
 ### 4. Placement & Calibration
-1. Place the 3 nodes roughly in a **triangle** around the room or hallway (e.g., 1–1.5 m height, clear of metal surfaces).
-2. Open the dashboard (`http://<SERVER_IP>:8095`), switch to **"Move nodes"** mode, and drag `N0` (Router), `N1`, `N2`, `N3` to their real coordinates on the 2D floorplan.
+1. Place the 3 nodes roughly in a **triangle** around the room or hallway (1–1.5 m height, clear of metal surfaces).
+2. Open `http://<SERVER_IP>:8095`, switch to **"Move nodes"** mode, and drag `N0` (Router), `N1`, `N2`, `N3` to their real coordinates.
 3. Use **"Draw walls"** to sketch your room layout.
-4. Click **"Recalibrate baseline"** while the room is empty (takes ~1 second).
-5. *(Optional)* Switch to **"RF Obstacle Scanner"** mode, carry **Node 3 (ESP32-C3 Mini)** on a power bank, and click your position on the map at different points behind walls/furniture to paint the RF attenuation layer.
+4. Click **"Recalibrate baseline"** while the room is empty (~1 second).
+5. *(Optional)* Switch to **"RF Obstacle Scanner"** mode, carry **Node 3 (ESP32-C3 Mini)** on a power bank, and click your position on the map behind walls/furniture to paint the RF attenuation layer.
 
 ---
 
 ## Over-The-Air (OTA) Firmware Updates
 
-All three environments use the `min_spiffs.csv` dual-OTA partition table (`2 × 1.9 MB` app slots, compatible with 4 MB, 8 MB, and 16 MB flash chips).
+All three environments use `min_spiffs.csv` (`2 × 1.9 MB` app slots, compatible with 4 MB, 8 MB, and 16 MB flash chips).
 
-### Updating the Master (Node 1)
-- **Web Browser:** Open `http://esp32-csi-master.local` (or its STA IP), select `.pio/build/esp32s3_master/firmware.bin`, and click **Flash Master OTA**.
-- **CLI (`espota`):**
-  ```bash
-  ./flash.sh ota esp32s3_master
-  ```
-
-### Updating Satellites (Node 2 & Node 3) Wirelessly
-During normal operation, satellites run pure ESP-NOW (no STA IP) for maximum CSI stability. To update them over Wi-Fi:
-1. Open `http://esp32-csi-master.local` and click **"Wake Node 2 (S3) in OTA Mode"** or **"Wake Node 3 (C3) in OTA Mode"** (the Master broadcasts `MSG_ENTER_OTA` over ESP-NOW).
-   - *Manual fallback:* Hold the **BOOT** button (`GPIO0` on S3, `GPIO9` on C3) while powering on the satellite for ~1.5 seconds.
-2. The satellite connects to Wi-Fi as `esp32-csi-node2.local` or `esp32-csi-node3.local` for **3 minutes** (it automatically reboots back to CSI mesh mode after timeout).
-3. Flash via browser (`http://esp32-csi-node2.local`) or CLI:
-   ```bash
-   ./flash.sh ota esp32s3_node2
-   ./flash.sh ota esp32c3_node3
-   ```
+- **Master (Node 1):** Open `http://esp32-csi-master.local`, select `.pio/build/esp32s3_master/firmware.bin`, or run `./flash.sh ota esp32s3_master`.
+- **Satellites (Node 2 & Node 3):**
+  1. Click **"Wake Node 2 (S3) in OTA Mode"** or **"Wake Node 3 (C3) in OTA Mode"** in `http://esp32-csi-master.local` (or hold `BOOT` on power-on for ~1.5 s).
+  2. The node joins Wi-Fi as `esp32-csi-node2.local` or `esp32-csi-node3.local` for **3 minutes**.
+  3. Run `./flash.sh ota esp32s3_node2` or `./flash.sh ota esp32c3_node3`.
 
 ---
 
 ## Home Assistant Integration (MQTT Auto-Discovery & REST)
 
-### Option 1 — MQTT Auto-Discovery (Recommended if you run Mosquitto)
-Set `MQTT_HOST`, `MQTT_USER`, and `MQTT_PASS` in `docker-compose.yml`. On startup, the server automatically registers a **`ESP32-CSI Mesh Radar`** device in Home Assistant with entities for:
+### Option 1 — MQTT Auto-Discovery
+Set `MQTT_HOST`, `MQTT_USER`, and `MQTT_PASS` in `docker-compose.yml`. On startup, the server registers an **`ESP32-CSI Mesh Radar`** device with entities for:
 - `binary_sensor.csi_presence`, `binary_sensor.csi_unknown_presence`, `binary_sensor.csi_2_4ghz_rf_interference`
 - `sensor.csi_people_moving`, `sensor.csi_people_still`, `sensor.csi_pets_detected`, `sensor.csi_breathing_rate`, `sensor.csi_ml_scene`, `sensor.csi_known_ble_nearby`, `sensor.csi_active_rf_links`
 
 ### Option 2 — Zero-Broker REST Endpoint (`GET /api/ha`)
-Add to Home Assistant's `configuration.yaml` (optional):
 ```yaml
 rest:
   - resource: http://<SERVER_IP>:8095/api/ha
@@ -202,7 +257,7 @@ rest:
 
 ## Physical Limitations & Expectations
 
-- **Wall Mapping:** Standard 2.4 GHz Wi-Fi (20/40 MHz bandwidth) has a time-of-flight range resolution of ~3.7–7.5 m, so 3 fixed ESP32 boards cannot generate a LiDAR-like millimeter CAD map automatically. Instead, this project combines a user-editable floorplan with a **portable RF attenuation survey mode** (excess dB loss + multipath spread) to highlight signal-blocking walls and obstacles.
+- **Wall Mapping:** Standard 2.4 GHz Wi-Fi (20/40 MHz bandwidth) has a time-of-flight range resolution of ~3.7–7.5 m, so 3 fixed ESP32 boards cannot generate a LiDAR-like millimeter CAD map automatically. This project pairs an editable floorplan with a **portable RF attenuation survey mode** (excess dB loss + multipath spread) to highlight signal-blocking walls and obstacles.
 - **Presence & Respiration:** Breathing detection (`0.15–0.55 Hz`) works best when the person is within 1–3 m of an active Fresnel link and the room has minimal moving mechanical clutter.
 
 ---
