@@ -1582,6 +1582,8 @@ class CsiMeshEngine:
                 and self.ml.pred_confidence >= 0.78
             )
 
+            primary_peak = 0.0
+            primary_is_mov = False
             for it in range(4):
                 cm_num = np.zeros((GRID_H, GRID_W), dtype=np.float32)
                 cs_num = np.zeros((GRID_H, GRID_W), dtype=np.float32)
@@ -1598,12 +1600,23 @@ class CsiMeshEngine:
                 ch_field = np.maximum(cm_field * 1.25, cs_field) + 0.15 * np.minimum(cm_field, cs_field)
 
                 peak_val = float(np.max(ch_field))
-                min_req = 0.36 if it == 0 else (0.31 if (it == 1 and ml_multi_boost) else 0.38)
+                if it == 0:
+                    min_req = 0.36
+                elif ml_multi_boost and it == 1:
+                    min_req = 0.34
+                elif primary_is_mov:
+                    # Suppress mirror/echo lobes at opposite node endpoints during motion
+                    min_req = max(0.52, primary_peak * 0.58)
+                else:
+                    min_req = max(0.42, primary_peak * 0.48)
                 if peak_val < min_req:
                     break
 
                 flat_idx = int(np.argmax(ch_field))
                 r, c = divmod(flat_idx, GRID_W)
+                # Require real heatmap support for secondary peaks (prevents ghost targets with no heatmap)
+                if it >= 1 and float(self.heatmap[r, c]) < 0.34:
+                    break
                 r0, r1 = max(0, r - 2), min(GRID_H, r + 3)
                 c0, c1 = max(0, c - 2), min(GRID_W, c + 3)
                 sub = ch_field[r0:r1, c0:c1]
@@ -1616,9 +1629,13 @@ class CsiMeshEngine:
                 mv = float(cm_field[r, c])
                 sv = float(cs_field[r, c])
                 is_mov_det = (mv >= 0.22 and mv >= sv * 0.72)
+                if it == 0:
+                    primary_peak = peak_val
+                    primary_is_mov = is_mov_det
 
-                full_cut = 0.28 if is_mov_det else 0.36
-                part_cut = 0.14 if is_mov_det else 0.16
+                # Stronger Fresnel cut during motion to suppress opposite-end mirror lobes (e.g. Master <-> Node 3)
+                full_cut = 0.22 if is_mov_det else 0.34
+                part_cut = 0.12 if is_mov_det else 0.16
                 for pair in active_pairs_this_tick:
                     x1, y1, x2, y2, llen, sig = edge_geom_map[pair]
                     ex_p = max(0.0, math.hypot(px - x1, py - y1) + math.hypot(px - x2, py - y2) - llen)
