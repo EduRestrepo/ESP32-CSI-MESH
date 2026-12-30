@@ -2,7 +2,7 @@
 
 A multi-node **Wi-Fi Channel State Information (CSI)** + **Bluetooth Low Energy (BLE)** sensing platform built for a 3-node ESP32 mesh (2× **ESP32-S3 DevKitC-1** + 1× **ESP32-C3 Mini**) paired with a real-time **Dockerized RF Tomography & Signal Processing Server**.
 
-It transforms three inexpensive ESP32 boards + your existing Wi-Fi router into a device-free indoor radar capable of presence detection, respiration monitoring, pet tracking, BLE trilateration, and Home Assistant integration.
+It transforms three inexpensive ESP32 boards + your existing Wi-Fi router into a device-free indoor radar capable of presence detection, respiration monitoring, pet tracking, and BLE trilateration.
 
 ---
 
@@ -14,7 +14,7 @@ It transforms three inexpensive ESP32 boards + your existing Wi-Fi router into a
 | **TDMA 9-Link CSI Mesh (`25 Hz`)** | ✅ **Active in Firmware** | `40 ms` TDMA cycle (`+12 ms` Node 2, `+24 ms` Node 3) + `45 ms` router ping (`0→1`) + passive router BSSID capture (`0→2`, `0→3`). |
 | **Staggered BLE Scanner (`NimBLE`)** | ✅ **Active in Firmware** | `320 ms` passive scan every `4.5 s`, staggered by `NODE_ID`, with Apple Continuity rotating-MAC clustering on server. |
 | **Wireless OTA (Master + Satellites)** | ✅ **Implemented** | ArduinoOTA + Web OTA on Master (`:80`), plus ESP-NOW `MSG_ENTER_OTA` wake-up with `180 s` auto-return timeout on satellites. |
-| **Docker Tomography Server (`:8095` / `:5555/udp`)** | ✅ **Code Complete** | FastAPI + NumPy RTI, FFT, Kalman tracker, 42-feature `RandomForest` scene classifier, WebSocket UI, and Home Assistant MQTT/REST. |
+| **Docker Tomography Server (`:8095` / `:5555/udp`)** | ✅ **Code Complete** | FastAPI + NumPy RTI, FFT, Kalman tracker, 42-feature `RandomForest` scene classifier, and WebSocket UI. |
 | **Calibrated Runtime Data (local)** | ✅ **9-Link Baseline Ready** | Local floorplan (4 nodes, 3 walls), 9-link baseline (`0→1..3`, `1↔2`, `1↔3`, `2↔3`), and labeled ML dataset verified in `server/data/` (gitignored). |
 
 ---
@@ -46,9 +46,7 @@ flowchart TB
         UDP["UDP Ingest :5555<br/>0x10 CSI · 0x11 BLE · 0x12 Heartbeat"]
         ENG["Signal Engine<br/>Fresnel RTI · CLEAN · Kalman · FFT · RandomForest"]
         UI["WebSocket Dashboard :8095<br/>2D Heatmap · ML Recorder · RF Wall Mapper"]
-        HA["Home Assistant Bridge<br/>MQTT Auto-Discovery & GET /api/ha"]
         UDP --> ENG --> UI
-        ENG --> HA
     end
 
     N1 -- "Binary UDP :5555" --> UDP
@@ -154,7 +152,7 @@ ESP32-CSI-MESH/
     ├── Dockerfile
     ├── requirements.txt
     └── app/
-        ├── main.py                 # FastAPI, WebSocket, UDP receiver, REST & MQTT
+        ├── main.py                 # FastAPI, WebSocket, UDP receiver & REST API
         ├── engine.py               # Coverage-normalized RTI, FFT, Kalman & BLE fusion
         ├── ml_classifier.py        # 42-feature RandomForest live scene classifier
         ├── storage.py              # Floorplan, walls, baseline & 24h traffic persistence
@@ -217,43 +215,6 @@ All three environments use `min_spiffs.csv` (`2 × 1.9 MB` app slots, compatible
 
 ---
 
-## Home Assistant Integration (MQTT Auto-Discovery & REST)
-
-### Option 1 — MQTT Auto-Discovery
-Set `MQTT_HOST`, `MQTT_USER`, and `MQTT_PASS` in `docker-compose.yml`. On startup, the server registers an **`ESP32-CSI Mesh Radar`** device with entities for:
-- `binary_sensor.csi_presence`, `binary_sensor.csi_unknown_presence`, `binary_sensor.csi_2_4ghz_rf_interference`
-- `sensor.csi_people_moving`, `sensor.csi_people_still`, `sensor.csi_pets_detected`, `sensor.csi_breathing_rate`, `sensor.csi_ml_scene`, `sensor.csi_known_ble_nearby`, `sensor.csi_active_rf_links`
-
-### Option 2 — Zero-Broker REST Endpoint (`GET /api/ha`)
-```yaml
-rest:
-  - resource: http://<SERVER_IP>:8095/api/ha
-    scan_interval: 2
-    binary_sensor:
-      - name: "CSI Presence"
-        value_template: "{{ value_json.presence }}"
-        device_class: occupancy
-      - name: "CSI Unknown Presence"
-        value_template: "{{ value_json.unknown_presence }}"
-        device_class: motion
-      - name: "CSI Microwave Interference"
-        value_template: "{{ value_json.rf_interference }}"
-        device_class: problem
-    sensor:
-      - name: "CSI People Moving"
-        value_template: "{{ value_json.people_moving }}"
-      - name: "CSI People Still"
-        value_template: "{{ value_json.people_still }}"
-      - name: "CSI Pets"
-        value_template: "{{ value_json.pets }}"
-      - name: "CSI ML Scene"
-        value_template: "{{ value_json.ml_scene }}"
-      - name: "CSI Breathing RPM"
-        value_template: "{{ value_json.breath_rpm }}"
-        unit_of_measurement: "rpm"
-```
-
----
 
 ## Physical Limitations & Expectations
 
