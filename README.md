@@ -1,8 +1,12 @@
 # ESP32-CSI Mesh + BLE: 2D RF Tomography & Presence Radar
 
-A multi-node **Wi-Fi Channel State Information (CSI)** + **Bluetooth Low Energy (BLE)** sensing platform built for a 3-node ESP32 mesh (2× **ESP32-S3 DevKitC-1** + 1× **ESP32-C3 Mini**) paired with a real-time **Dockerized RF Tomography & Signal Processing Server**.
+An experimental **device-free indoor radar** that uses the **2.4 GHz Wi-Fi radio waves** of three inexpensive ESP32 boards (2× **ESP32-S3 DevKitC-1** + 1× **ESP32-C3 Mini**) and your existing Wi-Fi router to detect **human movement, stationary presence, and real-time 2D motion tracking**—with no cameras, no wearables, and no dedicated radar hardware.
 
-It transforms three inexpensive ESP32 boards + your existing Wi-Fi router into a device-free indoor radar capable of presence detection, respiration monitoring, pet tracking, and BLE trilateration.
+### What It Tries to Do
+Every time a person walks through a room—or even sits still and breathes—their body reflects, scatters, and attenuates the surrounding 2.4 GHz radio waves. By capturing **Wi-Fi Channel State Information (CSI)** across a synchronized **9-link RF mesh** (`25 Hz` TDMA) alongside **BLE** RSSI sightings, this project feeds a real-time **Dockerized RF Tomography & Signal Processing Server** (FastAPI + NumPy) that:
+- Measures how **32 OFDM subcarriers** (amplitude, multipath spread, and phase jitter) are perturbed along each radio path between the router and the three ESP32 nodes.
+- Reconstructs a live **2D thermal motion & presence heatmap** using Fresnel-zone **Radio Tomographic Imaging (RTI)** and iterative **CLEAN** edge deconvolution.
+- Tracks moving targets in 2D space with a **Constant-Velocity Kalman Filter**, while distinguishing walking motion, calm seated breathing (RPM), pet crossings, and 2.4 GHz interference via **FFT + a trainable `RandomForest` classifier**.
 
 ---
 
