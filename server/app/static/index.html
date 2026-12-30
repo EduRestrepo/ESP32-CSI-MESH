@@ -87,10 +87,9 @@
       <button class="primary" id="btnRecal" title="Waits automatically for room stillness and saves the empty-room baseline to disk">Recalibrate Empty Room</button>
       <select id="selSim">
         <option value="off">Simulator: OFF (Live)</option>
-        <option value="multi">Demo: 2 People + Pet</option>
+        <option value="multi">Demo: 2 People</option>
         <option value="walking">Demo: 1 Person Walking</option>
         <option value="breathing">Demo: 1 Person Still</option>
-        <option value="pet">Demo: Pet</option>
       </select>
     </div>
   </header>
@@ -100,7 +99,6 @@
   <div class="kpis">
     <div class="card"><div class="lbl">People Moving</div><div class="val" id="kpiMov" style="color:#fca5a5">0</div></div>
     <div class="card"><div class="lbl">People Still / Breath</div><div class="val" id="kpiStill" style="color:#d8b4fe">0</div></div>
-    <div class="card"><div class="lbl">Pets (Cat / Dog)</div><div class="val" id="kpiPets" style="color:#fcd34d">0</div></div>
     <div class="card"><div class="lbl">ML Prediction</div><div class="val" id="kpiMl" style="font-size:.95rem;color:#7dd3fc">Untrained</div></div>
     <div class="card"><div class="lbl">Breathing / Links</div><div class="val" id="kpiMesh">- / 0</div></div>
     <div class="card"><div class="lbl">BLE / UDP RX</div><div class="val" id="kpiBleUdp">0 / 0</div></div>
@@ -138,7 +136,6 @@
       <div class="legend">
         <span><span class="dot PERSON_MOVING"></span>Person moving</span>
         <span><span class="dot PERSON_STILL"></span>Person still / breathing</span>
-        <span><span class="dot PET"></span>Pet (cat / dog)</span>
         <span><span style="color:#38bdf8;margin-right:4px">◆</span>BLE nearby</span>
         <span><span style="color:#22c55e;margin-right:4px">◆</span>Known BLE</span>
       </div>
@@ -173,7 +170,7 @@
       <div class="panel">
         <div class="panel-hdr">
           <div class="panel-title">Bluetooth (BLE) Fusion</div>
-          <span class="muted">Tag phones, watches, or pet collars</span>
+          <span class="muted">Tag phones or watches</span>
         </div>
         <div class="ble-scroll">
           <table>
@@ -212,8 +209,8 @@
     </div>
     <div class="panel">
       <div class="panel-hdr">
-        <div class="panel-title">FFT Spectrum (Breathing · Walking · Pet / Fan)</div>
-        <span class="muted">Purple: Breath | Red: Walk | Amber: Pet / Fast</span>
+        <div class="panel-title">FFT Spectrum (Breathing · Walking · Fast / Fan)</div>
+        <span class="muted">Purple: Breath | Red: Walk | Amber: Fast</span>
       </div>
       <canvas id="fftCanvas"></canvas>
     </div>
@@ -673,7 +670,6 @@ function renderPanels() {
 
   document.getElementById('kpiMov').textContent = c.people_moving;
   document.getElementById('kpiStill').textContent = c.people_still;
-  document.getElementById('kpiPets').textContent = c.pets;
 
   const ml = state.ml || {};
   document.getElementById('kpiMl').textContent = ml.trained
@@ -751,11 +747,13 @@ function renderPanels() {
   // ML trainer panel
   const labels = ml.labels || {};
   const counts = ml.sample_counts || {};
+  const sess = ml.sessions_per_class || {};
   const mHtml = Object.entries(labels).map(([key, name]) => {
     const isRec = ml.recording === key;
     const cnt = counts[key] || 0;
+    const ns = sess[key] || 0;
     return `<div class="ml-btn ${isRec ? 'rec' : ''}">
-      <div><b>${name}</b><br><span class="muted">${cnt} samples</span></div>
+      <div><b>${name}</b><br><span class="muted">${cnt} samples${ns ? ` · ${ns} sess` : ''}</span></div>
       <button onclick="${isRec ? 'stopMlRec()' : `startMlRec('${key}')`}">${isRec ? `Stop (${ml.recording_remaining_s}s)` : 'Record 15s'}</button>
     </div>`;
   }).join('');
@@ -765,9 +763,10 @@ function renderPanels() {
   if (ml.recording) {
     mlSt.textContent = `🔴 Recording "${labels[ml.recording]}" (${ml.recording_remaining_s}s left, +${ml.recording_added} samples)...`;
   } else if (ml.trained) {
-    mlSt.textContent = `✅ Model trained (${ml.classes.length} classes · CV accuracy: ${ml.accuracy != null ? Math.round(ml.accuracy * 100) + '%' : 'OK'})`;
+    const mInfo = [ml.model_name, ml.cv_mode].filter(Boolean).join(' · ');
+    mlSt.textContent = `✅ Model trained (${ml.classes.length} classes · CV: ${ml.accuracy != null ? Math.round(ml.accuracy * 100) + '%' : 'N/A'}${mInfo ? ' · ' + mInfo : ''})`;
   } else {
-    mlSt.textContent = 'Record 15 s of at least 2 scenes and click "Train ML Model"';
+    mlSt.textContent = 'Record 15 s (ideally 2+ sessions) of at least 2 scenes and click "Train ML Model"';
   }
   const probs = ml.probs || {};
   document.getElementById('mlProbs').textContent = Object.keys(probs).length
@@ -796,8 +795,7 @@ window.tagBle = async (mac, oldName, oldKind) => {
   if (name === null) return;
   let kind = oldKind || 'person';
   if (name.trim()) {
-    const isPet = confirm('Is this BLE device a PET (collar / tracker)?\nOK = Pet | Cancel = Person');
-    kind = isPet ? 'pet' : 'person';
+    kind = 'person';
   }
   await fetch('/api/ble/tag', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mac, name, kind }) });
 };

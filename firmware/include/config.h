@@ -30,10 +30,12 @@
 #define TDMA_CYCLE_MS         40
 #define TDMA_SLOT_MS          12
 
-// Staggered non-blocking passive BLE scan windows for Wi-Fi coexistence
-#define BLE_SCAN_ENABLED      1
-#define BLE_SCAN_INTERVAL_MS  4500
-#define BLE_SCAN_DURATION_MS  320
+// Staggered non-blocking passive BLE scan windows with randomized interval jitter
+// (avoids fixed periodic gaps like 4.5s = 0.222 Hz = 13.3 RPM inside the breathing band)
+#define BLE_SCAN_ENABLED          1
+#define BLE_SCAN_INTERVAL_MIN_MS  5500
+#define BLE_SCAN_INTERVAL_MAX_MS  8500
+#define BLE_SCAN_DURATION_MS      220
 
 // Satellite auto-channel discovery if Master beacon is lost
 #define SATELLITE_LOST_MS     3000

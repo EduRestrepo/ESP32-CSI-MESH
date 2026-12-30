@@ -30,7 +30,14 @@ enum UdpPacketType : uint8_t {
 
 #pragma pack(push, 1)
 
-// CSI summary for a directed link observed by `rx_node` from `tx_node` (48 bytes)
+// LinkCsiSample::flags bit definitions
+#define CSI_FLAG_VALID            0x01 // Sample is valid
+#define CSI_FLAG_HT40_CWB         0x02 // rx_ctrl.cwb == 1 (40 MHz)
+#define CSI_FLAG_SIG_HT           0x04 // rx_ctrl.sig_mode >= 1 (802.11n HT)
+#define CSI_FLAG_LAYOUT_CENTERED  0x08 // Receiver CSI buffer used centered [-32..+31] layout
+#define CSI_FLAG_V2_METRICS       0x10 // v2: linear-sanitized phase_jitter + reserved=(ratio_std<<8 | age_ms_x2)
+
+// CSI summary for a directed link observed by `rx_node` from `tx_node` (48 bytes — wire-compatible)
 struct LinkCsiSample {
     uint8_t  tx_node;                     // 0=Router/GW, 1=Master S3, 2=Node2 S3, 3=Node3 C3
     uint8_t  rx_node;                     // Observer node ID
@@ -39,11 +46,11 @@ struct LinkCsiSample {
     uint16_t seq;                         // Per-link sequence counter
     uint16_t amp_mean_x10;                // Mean amplitude * 10
     uint16_t amp_std_x10;                 // Subcarrier std dev (multipath spread) * 10
-    uint16_t phase_jitter_x100;           // Differential phase std dev * 100
+    uint16_t phase_jitter_x100;           // v2: linear-sanitized phase residual RMS (STO/CFO removed) * 100
     uint8_t  channel;                     // Active Wi-Fi channel
-    uint8_t  flags;                       // bit0=valid, bit1=ht40/secondary
-    uint16_t reserved;
-    uint8_t  subcarriers[NUM_SUBCARRIERS];// 32 active subcarrier amplitudes (0..255)
+    uint8_t  flags;                       // CSI_FLAG_* bitmask
+    uint16_t reserved;                    // v2: low byte = capture age_ms/2 (0..510ms), high byte = CSI subcarrier-ratio dispersion * 10
+    uint8_t  subcarriers[NUM_SUBCARRIERS];// 32 strictly valid, frequency-ordered active OFDM subcarrier amplitudes (0..255)
 };
 
 // Compact BLE sighting (12 bytes)

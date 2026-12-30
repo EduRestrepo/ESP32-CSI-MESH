@@ -37,7 +37,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "settings": {
         "motion_threshold": 2.1,
         "breath_threshold": 0.40,
-        "pet_sensitivity": 1.0,
         "ble_tx_ref": -58.0,
         "ble_path_n": 2.4,
     },

@@ -6,8 +6,10 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
+from scipy.signal import lombscargle
 
-from app.ml_classifier import SceneMlClassifier
+from app.ml_classifier import CANONICAL_EDGES, SceneMlClassifier
 from app.storage import (
     load_baseline,
     load_traffic_grid,
@@ -22,6 +24,8 @@ UDP_CSI_LINK = 0x10
 UDP_BLE_BATCH = 0x11
 UDP_NODE_HEART = 0x12
 
+CSI_FLAG_V2_METRICS = 0x10
+
 NUM_SUBCARRIERS = 32
 GRID_W = 40
 GRID_H = 30
@@ -32,6 +36,12 @@ FMT_CSI_PKT = "<HBBIBB" + "BBbbHHHHBBH32B"      # 58 bytes
 FMT_BLE_HDR = "<HBBIBB"                          # 10 bytes
 FMT_BLE_ITEM = "<6BbBbBH"                        # 12 bytes
 FMT_HEARTBEAT = "<HBBIBBBBb6BHII"                # 29 bytes
+
+# Precomputed angular frequency grids for Lomb-Scargle (fine 0.30 RPM breathing grid)
+_BREATH_FREQS = np.linspace(0.15, 0.55, 81, dtype=np.float64)
+_BREATH_ANG_FREQS = 2.0 * np.pi * _BREATH_FREQS
+_MOTION_FREQS = np.linspace(0.65, 6.50, 96, dtype=np.float64)
+_MOTION_ANG_FREQS = 2.0 * np.pi * _MOTION_FREQS
 
 BLE_VENDORS = {
     0x004C: "Apple",
@@ -54,6 +64,34 @@ def mac_str(raw6: Tuple[int, ...]) -> str:
     return ":".join(f"{b:02X}" for b in raw6)
 
 
+def _segments_intersect(
+    ax: float, ay: float, bx: float, by: float,
+    cx: float, cy: float, dx: float, dy: float,
+) -> bool:
+    """Exact 2D line-segment intersection test (used for wall-aware RTI & Kalman)."""
+    def orient(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> float:
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+
+    o1 = orient(ax, ay, bx, by, cx, cy)
+    o2 = orient(ax, ay, bx, by, dx, dy)
+    o3 = orient(cx, cy, dx, dy, ax, ay)
+    o4 = orient(cx, cy, dx, dy, bx, by)
+    return (o1 * o2 < 0.0) and (o3 * o4 < 0.0)
+
+
+def _count_walls_crossed(
+    ax: float, ay: float, bx: float, by: float, walls: List[Dict[str, Any]]
+) -> int:
+    cnt = 0
+    for w in walls:
+        if _segments_intersect(
+            ax, ay, bx, by,
+            float(w["x1"]), float(w["y1"]), float(w["x2"]), float(w["y2"]),
+        ):
+            cnt += 1
+    return cnt
+
+
 @dataclass
 class LinkState:
     key: str
@@ -61,22 +99,38 @@ class LinkState:
     rx_node: int
     empty_baseline: Optional[np.ndarray] = None
     dynamic_baseline: Optional[np.ndarray] = None
+    sub_weights: np.ndarray = field(default_factory=lambda: np.full(NUM_SUBCARRIERS, 1.0 / NUM_SUBCARRIERS, dtype=np.float32))
     calibrating_samples: List[np.ndarray] = field(default_factory=list)
+    calibrating_rssi: List[float] = field(default_factory=list)
+    calibrating_ratio: List[float] = field(default_factory=list)
+    empty_rssi: Optional[float] = None
+    rssi_nf: float = 1.5
+    empty_ratio_std: float = 0.0
     noise_floor_static: float = 0.8
     noise_floor_dyn: float = 0.7
+
+    # Hampel outlier filter windows (7-sample rolling median + MAD)
+    hampel_sub_win: deque = field(default_factory=lambda: deque(maxlen=7))
+    hampel_rssi_win: deque = field(default_factory=lambda: deque(maxlen=7))
+
     last_amp: np.ndarray = field(default_factory=lambda: np.zeros(NUM_SUBCARRIERS, dtype=np.float32))
     rssi: float = -70.0
     noise_floor: float = -95.0
     multipath_spread: float = 0.0
     phase_jitter: float = 0.0
+    ratio_std: float = 0.0
+    v2_metrics: bool = False
     channel: int = 0
     seq: int = 0
     pkt_count: int = 0
     last_ts: float = 0.0
+    last_cap_ts: float = 0.0
 
-    delta_hist: deque = field(default_factory=lambda: deque(maxlen=220))
-    ts_hist: deque = field(default_factory=lambda: deque(maxlen=220))
-    mean_hist: deque = field(default_factory=lambda: deque(maxlen=220))
+    # Long circular buffers (up to ~20s at 25 Hz) for PCA + Lomb-Scargle respiration & motion
+    delta_hist: deque = field(default_factory=lambda: deque(maxlen=500))
+    ts_hist: deque = field(default_factory=lambda: deque(maxlen=500))
+    sub_hist: deque = field(default_factory=lambda: deque(maxlen=500))
+    dyn_hist: deque = field(default_factory=lambda: deque(maxlen=80))
 
     static_shift: float = 0.0
     static_smooth: float = 0.0
@@ -87,7 +141,11 @@ class LinkState:
     recent_din_peak: float = 0.0
     still_no_breath_since: float = 0.0
     fs_hz: float = 0.0
+    sub_corr: float = 0.0
     breath_energy: float = 0.0
+    breath_snr: float = 0.0
+    breath_acorr: float = 0.0
+    raw_breath_rpm: float = 0.0
     breath_rpm: float = 0.0
     walk_energy: float = 0.0
     fast_energy: float = 0.0
@@ -129,70 +187,130 @@ class BleDeviceRuntime:
 
 @dataclass
 class TrackedTarget:
-    """2D Constant-Velocity Kalman Filter target with birth hysteresis & speed clamp."""
+    """Full 4x4 Constant-Velocity Kalman Filter target with Mahalanobis gating & wall safety."""
     track_id: int
     x: float
     y: float
     vx: float = 0.0
     vy: float = 0.0
-    # 4x4 state covariance diagonal approximation for fast, rock-solid 10 Hz updates
-    p_pos: float = 1.0
-    p_vel: float = 1.0
+    # Full 4x4 covariance matrix P over state [x, y, vx, vy]
+    P: np.ndarray = field(default_factory=lambda: np.diag([0.8, 0.8, 1.0, 1.0]).astype(np.float64))
     kind: str = "PERSON_MOVING"
     confidence: float = 0.5
     zone: str = "General area"
     breath_rpm: float = 0.0
     ble_name: str = ""
-    hits: int = 1                 # Birth hysteresis: requires >=3 consecutive hits to display!
+    hits: int = 1
     confirmed: bool = False
     last_seen: float = 0.0
     last_pred_ts: float = 0.0
     trail: deque = field(default_factory=lambda: deque(maxlen=22))
 
-    def predict(self, now: float, rw: float, rh: float) -> None:
+    def predict(self, now: float, rw: float, rh: float, walls: Optional[List[Dict[str, Any]]] = None) -> None:
         dt = max(0.02, min(0.5, now - self.last_pred_ts)) if self.last_pred_ts > 0 else 0.1
         self.last_pred_ts = now
-        # Dampen velocity smoothly so stationary targets stop dead without overshooting
-        self.vx *= 0.80
-        self.vy *= 0.80
+        damp = 0.80
+
+        F = np.array([
+            [1.0, 0.0, dt, 0.0],
+            [0.0, 1.0, 0.0, dt],
+            [0.0, 0.0, damp, 0.0],
+            [0.0, 0.0, 0.0, damp],
+        ], dtype=np.float64)
+        q_pos = 0.22 * dt
+        q_vel = 0.55 * dt
+        Q = np.diag([q_pos, q_pos, q_vel, q_vel])
+
+        state = np.array([self.x, self.y, self.vx, self.vy], dtype=np.float64)
+        pred = F @ state
+
         # Physical human max indoor walking speed clamp (2.4 m/s)
-        spd = math.hypot(self.vx, self.vy)
+        spd = math.hypot(float(pred[2]), float(pred[3]))
         if spd > 2.4:
             scale = 2.4 / spd
-            self.vx *= scale
-            self.vy *= scale
-        self.x = round(max(0.2, min(rw - 0.2, self.x + self.vx * dt)), 2)
-        self.y = round(max(0.2, min(rh - 0.2, self.y + self.vy * dt)), 2)
-        self.p_pos += 0.25 * dt
-        self.p_vel += 0.50 * dt
+            pred[2] *= scale
+            pred[3] *= scale
 
-    def update(self, mx: float, my: float, now: float, rw: float, rh: float, still_req_hits: int = 4) -> None:
+        nx = max(0.2, min(rw - 0.2, float(pred[0])))
+        ny = max(0.2, min(rh - 0.2, float(pred[1])))
+        # Do not let pure ballistic prediction coast through a solid wall
+        if walls and _count_walls_crossed(self.x, self.y, nx, ny, walls) > 0:
+            nx, ny = self.x, self.y
+            pred[2] *= 0.2
+            pred[3] *= 0.2
+
+        self.x = round(nx, 2)
+        self.y = round(ny, 2)
+        self.vx = float(pred[2])
+        self.vy = float(pred[3])
+        self.P = F @ self.P @ F.T + Q
+
+    def mahalanobis_dist(self, mx: float, my: float, r_meas: float = 0.30) -> float:
+        S = self.P[:2, :2] + np.eye(2, dtype=np.float64) * r_meas
+        innov = np.array([mx - self.x, my - self.y], dtype=np.float64)
+        try:
+            d2 = float(innov @ np.linalg.solve(S, innov))
+            return math.sqrt(max(0.0, d2))
+        except np.linalg.LinAlgError:
+            return math.hypot(mx - self.x, my - self.y)
+
+    def update(
+        self,
+        mx: float,
+        my: float,
+        now: float,
+        rw: float,
+        rh: float,
+        still_req_hits: int = 4,
+        r_meas: float = 0.28,
+        is_aux_ble: bool = False,
+        walls: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
         dt = max(0.05, min(0.5, now - self.last_seen)) if self.last_seen > 0 else 0.1
-        r_meas = 0.25
-        k_pos = self.p_pos / (self.p_pos + r_meas)
-        innov_x = mx - self.x
-        innov_y = my - self.y
-        # Allow responsive handover across sparse node corridors (up to ~3.2 m/s, 0.75 m per 10 Hz step)
-        max_step = max(0.75, 3.2 * dt)
-        step_d = math.hypot(innov_x, innov_y)
-        if step_d > max_step:
-            innov_x *= max_step / step_d
-            innov_y *= max_step / step_d
+        H = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float64)
+        R = np.eye(2, dtype=np.float64) * r_meas
 
-        new_x = max(0.2, min(rw - 0.2, self.x + k_pos * innov_x))
-        new_y = max(0.2, min(rh - 0.2, self.y + k_pos * innov_y))
-        self.vx = 0.50 * self.vx + 0.50 * ((new_x - self.x) / dt)
-        self.vy = 0.50 * self.vy + 0.50 * ((new_y - self.y) / dt)
+        innov = np.array([mx - self.x, my - self.y], dtype=np.float64)
+        max_step = max(0.75, 3.2 * dt) if not is_aux_ble else 0.45
+        step_d = float(np.linalg.norm(innov))
+        if step_d > max_step:
+            innov *= max_step / step_d
+
+        S = H @ self.P @ H.T + R
+        try:
+            K = self.P @ H.T @ np.linalg.inv(S)
+        except np.linalg.LinAlgError:
+            K = np.zeros((4, 2), dtype=np.float64)
+            K[0, 0] = K[1, 1] = 0.5
+
+        state = np.array([self.x, self.y, self.vx, self.vy], dtype=np.float64)
+        upd = state + K @ innov
+
+        new_x = max(0.2, min(rw - 0.2, float(upd[0])))
+        new_y = max(0.2, min(rh - 0.2, float(upd[1])))
+        if walls and is_aux_ble and _count_walls_crossed(self.x, self.y, new_x, new_y, walls) > 0:
+            return
+
+        # Joseph-form covariance update preserves symmetry & positive definiteness
+        I4 = np.eye(4, dtype=np.float64)
+        IKH = I4 - K @ H
+        self.P = IKH @ self.P @ IKH.T + K @ R @ K.T
+        self.P[0, 0] = max(0.14, self.P[0, 0])
+        self.P[1, 1] = max(0.14, self.P[1, 1])
+
+        self.vx = float(np.clip(upd[2], -2.4, 2.4))
+        self.vy = float(np.clip(upd[3], -2.4, 2.4))
         self.x = round(new_x, 2)
         self.y = round(new_y, 2)
-        self.p_pos = max(0.22, (1.0 - k_pos) * self.p_pos)
-        self.hits += 1
-        req_hits = 2 if self.kind == "PET" else (3 if self.kind == "PERSON_MOVING" else still_req_hits)
-        if self.hits >= req_hits:
-            self.confirmed = True
-        self.last_seen = now
-        self.last_pred_ts = now
-        self.trail.append({"x": self.x, "y": self.y})
+
+        if not is_aux_ble:
+            self.hits += 1
+            req_hits = 2 if self.kind == "PET" else (3 if self.kind == "PERSON_MOVING" else still_req_hits)
+            if self.hits >= req_hits:
+                self.confirmed = True
+            self.last_seen = now
+            self.last_pred_ts = now
+            self.trail.append({"x": self.x, "y": self.y})
 
 
 class CsiMeshEngine:
@@ -204,13 +322,18 @@ class CsiMeshEngine:
         self.udp_rx_total: int = 0
         self.started_at: float = time.time()
 
+        # Master monotonic clock alignment (for jitter-free capture timestamps)
+        self._master_clock_offset: Optional[float] = None
+        self._last_master_ms_raw: Optional[int] = None
+        self._master_ms_wrap_offset: int = 0
+
         # Persisted per-link empty-room baselines loaded from disk
         self._saved_baselines: Dict[str, Any] = load_baseline()
         self._baseline_dirty: bool = False
         self._last_baseline_save: float = time.time()
 
         # Smart Quiet Calibration state ("Auto-Wait" for stillness before locking baseline)
-        self.cal_state: str = "idle"      # idle | waiting_quiet | capturing | done
+        self.cal_state: str = "idle"
         self.cal_message: str = ""
         self.cal_started_at: float = 0.0
         self.cal_quiet_since: float = 0.0
@@ -221,7 +344,7 @@ class CsiMeshEngine:
         self.rf_interference_until: float = 0.0
         self._rf_int_streak: int = 0
 
-        # Multi-layer 2D RTI heatmaps & per-edge smoothed energies for CLEAN deconvolution
+        # Multi-layer 2D RTI heatmaps & per-edge smoothed energies for Tikhonov + CLEAN
         self.heatmap = np.zeros((GRID_H, GRID_W), dtype=np.float32)
         self.motion_heatmap = np.zeros((GRID_H, GRID_W), dtype=np.float32)
         self.motion_map = np.zeros((GRID_H, GRID_W), dtype=np.float32)
@@ -230,7 +353,7 @@ class CsiMeshEngine:
         self._edge_ema_m: Dict[Tuple[int, int], float] = {}
         self._edge_ema_s: Dict[Tuple[int, int], float] = {}
 
-        # Cached 2D grid & Fresnel weight matrices (recomputed only when room size or node coords change)
+        # Cached 2D grid, Wall-Aware Fresnel matrices & Woodbury Tikhonov factors
         self._grid_cache_key: Optional[Any] = None
         self._gx: Optional[np.ndarray] = None
         self._gy: Optional[np.ndarray] = None
@@ -238,17 +361,21 @@ class CsiMeshEngine:
         self._ble_gy: Optional[np.ndarray] = None
         self._edge_w_cache: Dict[Tuple[int, int], np.ndarray] = {}
         self._edge_geom_cache: Dict[Tuple[int, int], Tuple[float, float, float, float, float, float]] = {}
+        self._edge_base_rn: Dict[Tuple[int, int], float] = {}
+        self._tikh_B: Optional[np.ndarray] = None   # (1200, 6) = C_x @ W.T
+        self._tikh_G: Optional[np.ndarray] = None   # (6, 6)    = W @ C_x @ W.T
+        self._tikh_pairs: List[Tuple[int, int]] = []
 
         # 24-hour accumulated traffic heatmap (persisted periodically to disk)
         self.traffic_map = np.zeros((GRID_H, GRID_W), dtype=np.float32)
         self._last_traffic_save: float = time.time()
         self._load_persisted_traffic()
 
-        # 2D Kalman multi-target tracker
+        # 2D 4x4 Kalman multi-target tracker
         self.tracks: Dict[int, TrackedTarget] = {}
         self._next_track_id: int = 1
 
-        # Block 2: Trainable ML Scene Classifier
+        # Block 2: ML v2 Spatio-Temporal Classifier + HMM
         self.ml = SceneMlClassifier()
 
         # Global fusion state
@@ -282,6 +409,10 @@ class CsiMeshEngine:
             if l.empty_baseline is not None:
                 payload[k] = {
                     "empty": [round(float(v), 3) for v in l.empty_baseline],
+                    "weights": [round(float(v), 5) for v in l.sub_weights],
+                    "empty_rssi": round(float(l.empty_rssi), 2) if l.empty_rssi is not None else None,
+                    "rssi_nf": round(float(l.rssi_nf), 2),
+                    "empty_ratio_std": round(float(l.empty_ratio_std), 3),
                     "nf_static": round(float(l.noise_floor_static), 3),
                     "nf_dyn": round(float(l.noise_floor_dyn), 3),
                     "ts": round(time.time(), 1),
@@ -290,18 +421,39 @@ class CsiMeshEngine:
             self._saved_baselines.update(payload)
             save_baseline(self._saved_baselines)
 
+    def _master_ms_to_host_ts(self, master_ms: int, now: float) -> float:
+        """Aligns Master's millisecond clock to monotonic host seconds, handling reboots & 32-bit wrap."""
+        if self._last_master_ms_raw is not None:
+            diff = master_ms - self._last_master_ms_raw
+            if diff < -0x80000000:
+                self._master_ms_wrap_offset += 0x100000000
+            elif diff < -10000:
+                # Master rebooted cleanly -> re-anchor offset
+                self._master_ms_wrap_offset = 0
+                self._master_clock_offset = None
+        self._last_master_ms_raw = master_ms
+
+        master_s = (master_ms + self._master_ms_wrap_offset) / 1000.0
+        est_off = now - master_s
+        if self._master_clock_offset is None or abs(est_off - self._master_clock_offset) > 2.0:
+            self._master_clock_offset = est_off
+        else:
+            self._master_clock_offset = 0.995 * self._master_clock_offset + 0.005 * est_off
+        return master_s + self._master_clock_offset
+
     # ========================================================================
     # UDP Binary Packet Ingestion
     # ========================================================================
     def ingest_udp(self, data: bytes) -> None:
         if len(data) < 8:
             return
-        magic, ver, pkt_type, _master_ms = struct.unpack_from(FMT_HEADER, data, 0)
+        magic, ver, pkt_type, master_ms = struct.unpack_from(FMT_HEADER, data, 0)
         if magic != PROTO_MAGIC or ver != PROTO_VERSION:
             return
 
         self.udp_rx_total += 1
         now = time.time()
+        master_ts = self._master_ms_to_host_ts(master_ms, now)
 
         if pkt_type == UDP_CSI_LINK and len(data) >= struct.calcsize(FMT_CSI_PKT):
             fields = struct.unpack_from(FMT_CSI_PKT, data, 0)
@@ -315,7 +467,18 @@ class CsiMeshEngine:
             amp_std = fields[12] / 10.0
             phase_jitter = fields[13] / 100.0
             channel = fields[14]
+            flags = fields[15]
+            reserved = fields[16]
             subs = np.array(fields[17:17 + NUM_SUBCARRIERS], dtype=np.float32)
+
+            v2 = bool(flags & CSI_FLAG_V2_METRICS)
+            if v2:
+                age_ms = float((reserved & 0xFF) * 2)
+                ratio_std = float((reserved >> 8) & 0xFF) / 100.0
+                cap_ts = master_ts - (age_ms / 1000.0)
+            else:
+                ratio_std = 0.0
+                cap_ts = master_ts
 
             self._update_node_seen(rx_node, rx_chip, channel, now, simulated=False)
             if tx_node in (1, 2, 3):
@@ -324,7 +487,8 @@ class CsiMeshEngine:
             self._process_csi_sample(
                 tx_node=tx_node, rx_node=rx_node, rssi=rssi, noise=noise, seq=seq,
                 amp_mean=amp_mean, amp_std=amp_std, phase_jitter=phase_jitter,
-                channel=channel, subs=subs, now=now,
+                channel=channel, subs=subs, now=now, cap_ts=cap_ts,
+                ratio_std=ratio_std, v2_metrics=v2,
             )
 
         elif pkt_type == UDP_BLE_BATCH and len(data) >= struct.calcsize(FMT_BLE_HDR):
@@ -385,8 +549,6 @@ class CsiMeshEngine:
     # Smart Quiet Calibration ("Auto-Wait") + Persistent Baseline
     # ========================================================================
     def recalibrate(self, smart_wait: bool = True) -> Dict[str, Any]:
-        """If smart_wait=True, waits up to 8s for links to settle (no walking/microwave)
-        before freezing & persisting empty_baseline to disk!"""
         now = time.time()
         if not smart_wait:
             self._begin_baseline_capture(now)
@@ -405,16 +567,26 @@ class CsiMeshEngine:
         for link in self.links.values():
             link.empty_baseline = None
             link.dynamic_baseline = None
+            link.empty_rssi = None
+            link.empty_ratio_std = 0.0
             link.calibrating_samples.clear()
+            link.calibrating_rssi.clear()
+            link.calibrating_ratio.clear()
+            link.hampel_sub_win.clear()
+            link.hampel_rssi_win.clear()
             link.delta_hist.clear()
             link.ts_hist.clear()
-            link.mean_hist.clear()
+            link.sub_hist.clear()
+            link.dyn_hist.clear()
             link.static_shift = 0.0
             link.static_smooth = 0.0
             link.dynamic_delta = 0.0
             link.dynamic_smooth = 0.0
             link.delta = 0.0
             link.delta_smooth = 0.0
+            link.breath_rpm = 0.0
+            link.raw_breath_rpm = 0.0
+            link.breath_snr = 0.0
             link.classification = "EMPTY"
         self.tracks.clear()
         self.motion_history.clear()
@@ -423,7 +595,6 @@ class CsiMeshEngine:
     def _tick_calibration(self, now: float) -> None:
         if self.cal_state == "waiting_quiet":
             active = [l for l in self.links.values() if now - l.last_ts < 4.0]
-            # Check if scene is calm (no microwave and low dynamic delta across links)
             calm = (not self.rf_interference) and (
                 not active or sum(1 for l in active if l.dynamic_smooth > 1.2) <= max(0, len(active) // 4)
             )
@@ -438,7 +609,6 @@ class CsiMeshEngine:
                     self.cal_message = "RF / microwave interference active; waiting for calm..."
                 else:
                     self.cal_message = "Motion detected in room; waiting 1.5 s for stillness..."
-                # Fallback timeout after 10 s so manual click always completes eventually
                 if now - self.cal_started_at > 10.0:
                     self._begin_baseline_capture(now)
 
@@ -456,8 +626,16 @@ class CsiMeshEngine:
                 self.cal_message = "Calibration completed and saved."
 
     # ========================================================================
-    # Dual-Baseline CSI Signal Processing & FFT Classifier
+    # Upgraded Per-Link DSP: Hampel + 1/sigma^2 Weights + RSSI Shadow + PCA + Lomb-Scargle
     # ========================================================================
+    @staticmethod
+    def _default_weights_from_baseline(arr: np.ndarray) -> np.ndarray:
+        active = arr > 0.5
+        if not np.any(active):
+            return np.full(NUM_SUBCARRIERS, 1.0 / NUM_SUBCARRIERS, dtype=np.float32)
+        w = np.where(active, 1.0, 0.0).astype(np.float32)
+        return w / float(np.sum(w))
+
     def _process_csi_sample(
         self,
         tx_node: int,
@@ -471,12 +649,14 @@ class CsiMeshEngine:
         channel: int,
         subs: np.ndarray,
         now: float,
+        cap_ts: Optional[float] = None,
+        ratio_std: float = 0.0,
+        v2_metrics: bool = False,
     ) -> None:
         key = f"{tx_node}->{rx_node}"
         link = self.links.get(key)
         if link is None:
             link = LinkState(key=key, tx_node=tx_node, rx_node=rx_node)
-            # Restore persisted clean baseline from disk if available (survives Docker restarts!)
             saved = self._saved_baselines.get(key)
             if saved and len(saved.get("empty", [])) == NUM_SUBCARRIERS and self.cal_state != "capturing":
                 arr = np.array(saved["empty"], dtype=np.float32)
@@ -484,46 +664,122 @@ class CsiMeshEngine:
                 link.dynamic_baseline = arr.copy()
                 link.noise_floor_static = float(saved.get("nf_static", 0.8))
                 link.noise_floor_dyn = float(saved.get("nf_dyn", 0.7))
+                if saved.get("weights") and len(saved["weights"]) == NUM_SUBCARRIERS:
+                    w = np.maximum(0.0, np.array(saved["weights"], dtype=np.float32))
+                    sw = float(np.sum(w))
+                    link.sub_weights = (w / sw) if sw > 1e-6 else self._default_weights_from_baseline(arr)
+                else:
+                    link.sub_weights = self._default_weights_from_baseline(arr)
+                if saved.get("empty_rssi") is not None:
+                    link.empty_rssi = float(saved["empty_rssi"])
+                link.rssi_nf = float(saved.get("rssi_nf", 1.5))
+                link.empty_ratio_std = float(saved.get("empty_ratio_std", 0.0))
             self.links[key] = link
 
-        link.rssi = 0.7 * link.rssi + 0.3 * rssi if link.pkt_count > 0 else rssi
+        # Enforce strictly increasing capture timestamp per link for spectral algorithms
+        t_cap = float(cap_ts) if cap_ts is not None else now
+        if link.last_cap_ts > 0.0 and t_cap <= link.last_cap_ts:
+            t_cap = link.last_cap_ts + 0.001
+        link.last_cap_ts = t_cap
+
+        # 1) Hampel outlier filter (7-sample rolling median + 3*MAD) rejects impulsive spikes
+        link.hampel_sub_win.append(subs.copy())
+        link.hampel_rssi_win.append(rssi)
+        if len(link.hampel_sub_win) >= 5:
+            win_s = np.stack(link.hampel_sub_win)
+            med_s = np.median(win_s, axis=0)
+            mad_s = np.median(np.abs(win_s - med_s), axis=0) * 1.4826 + 0.60
+            subs_clean = np.where(np.abs(subs - med_s) > 3.0 * mad_s, med_s, subs).astype(np.float32)
+
+            win_r = np.array(link.hampel_rssi_win, dtype=np.float32)
+            med_r = float(np.median(win_r))
+            mad_r = float(np.median(np.abs(win_r - med_r))) * 1.4826 + 1.0
+            rssi_clean = med_r if abs(rssi - med_r) > 3.0 * mad_r else rssi
+        else:
+            subs_clean = subs
+            rssi_clean = rssi
+
+        link.rssi = 0.7 * link.rssi + 0.3 * rssi_clean if link.pkt_count > 0 else rssi_clean
         link.noise_floor = noise
         link.multipath_spread = 0.7 * link.multipath_spread + 0.3 * amp_std if link.pkt_count > 0 else amp_std
         link.phase_jitter = phase_jitter
+        link.ratio_std = ratio_std
+        link.v2_metrics = v2_metrics
         link.channel = channel
         link.seq = seq
         link.pkt_count += 1
         link.last_ts = now
-        link.last_amp = subs
+        link.last_amp = subs_clean
 
-        mean_val = float(np.mean(subs)) + 1e-3
-        norm_subs = subs * (25.0 / mean_val)
+        # Normalize only over active non-zero subcarriers so legacy zero-guard links don't distort scale
+        active_now = subs_clean > 0.5
+        if np.any(active_now):
+            mean_val = float(np.mean(subs_clean[active_now])) + 1e-3
+        else:
+            mean_val = float(np.mean(subs_clean)) + 1e-3
+        norm_subs = subs_clean * (25.0 / mean_val)
 
+        # 2) Empty-room baseline calibration with per-subcarrier 1/sigma_k^2 stability weights
         if link.empty_baseline is None:
             link.calibrating_samples.append(norm_subs)
+            link.calibrating_rssi.append(rssi_clean)
+            if v2_metrics:
+                link.calibrating_ratio.append(ratio_std)
             if len(link.calibrating_samples) >= 28:
                 stack = np.stack(link.calibrating_samples)
                 med = np.median(stack, axis=0).astype(np.float32)
                 link.empty_baseline = med.copy()
                 link.dynamic_baseline = med.copy()
+
+                # Stability weights: zero-out dead guard subcarriers, down-weight high-variance edges
+                active_mask = med > 0.5
+                var_k = np.var(stack, axis=0).astype(np.float32)
+                raw_w = np.where(active_mask, 1.0 / (var_k + 0.35), 0.0).astype(np.float32)
+                sw = float(np.sum(raw_w))
+                link.sub_weights = (raw_w / sw) if sw > 1e-6 else self._default_weights_from_baseline(med)
+
                 diffs = stack - med
-                rms_per_frame = np.sqrt(np.mean(diffs * diffs, axis=1))
+                rms_per_frame = np.sqrt(np.sum((diffs * diffs) * link.sub_weights[None, :], axis=1))
                 frame_to_frame = np.diff(stack, axis=0)
-                dyn_per_frame = np.sqrt(np.mean(frame_to_frame * frame_to_frame, axis=1))
+                dyn_per_frame = np.sqrt(np.sum((frame_to_frame * frame_to_frame) * link.sub_weights[None, :], axis=1))
+
                 cap = 1.25 if link.rssi > -68.0 else (1.85 if link.rssi > -78.0 else 2.40)
                 link.noise_floor_static = float(min(cap, max(0.45, np.percentile(rms_per_frame, 55))))
                 link.noise_floor_dyn = float(min(cap, max(0.40, np.percentile(dyn_per_frame, 55))))
+
+                rssi_arr = np.array(link.calibrating_rssi, dtype=np.float32)
+                link.empty_rssi = float(np.median(rssi_arr))
+                link.rssi_nf = float(np.clip(np.percentile(np.abs(rssi_arr - link.empty_rssi), 70), 0.8, 3.0))
+                link.empty_ratio_std = float(np.median(link.calibrating_ratio)) if link.calibrating_ratio else 0.0
+
                 link.calibrating_samples.clear()
+                link.calibrating_rssi.clear()
+                link.calibrating_ratio.clear()
                 if not self._saved_baselines.get(key):
                     self._baseline_dirty = True
             return
 
+        # 3) Weighted subcarrier deviation + Calibrated RSSI shadowing + v2 Quadrature CSI-Ratio
+        w_sub = link.sub_weights
         diff_static = norm_subs - link.empty_baseline
-        raw_static_rms = float(np.sqrt(np.mean(diff_static * diff_static)))
-        static_rms = max(0.0, raw_static_rms - link.noise_floor_static * 0.75)
+        raw_static_rms = float(np.sqrt(np.sum((diff_static * diff_static) * w_sub)))
+        static_sub_rms = max(0.0, raw_static_rms - link.noise_floor_static * 0.75)
+
+        # Recover common-mode LOS shadowing erased by mean normalization (bounded & noise-gated)
+        shadow_boost = 0.0
+        if link.empty_rssi is not None and link.rssi > -82.0:
+            rssi_dev = max(0.0, abs(link.rssi - link.empty_rssi) - link.rssi_nf * 1.15)
+            shadow_boost = min(2.2, 0.20 * rssi_dev)
+
+        # v2 Single-Antenna CSI Subcarrier Ratio quadrature channel (breaks amplitude Fresnel blind spots)
+        ratio_delta = 0.0
+        if v2_metrics and link.empty_ratio_std >= 0.0:
+            ratio_delta = min(1.5, max(0.0, abs(ratio_std - link.empty_ratio_std) - 0.07) * 2.2)
+
+        static_rms = static_sub_rms + shadow_boost + 0.45 * ratio_delta
 
         diff_dyn = norm_subs - link.dynamic_baseline
-        raw_dyn_rms = float(np.sqrt(np.mean(diff_dyn * diff_dyn)))
+        raw_dyn_rms = float(np.sqrt(np.sum((diff_dyn * diff_dyn) * w_sub)))
         link.dynamic_baseline = 0.93 * link.dynamic_baseline + 0.07 * norm_subs
         dyn_rms = max(0.0, raw_dyn_rms - link.noise_floor_dyn * 0.75)
 
@@ -532,50 +788,81 @@ class CsiMeshEngine:
             if static_rms < thresh * 0.35 and dyn_rms < thresh * 0.25:
                 link.empty_baseline = 0.996 * link.empty_baseline + 0.004 * norm_subs
                 link.noise_floor_dyn = 0.995 * link.noise_floor_dyn + 0.005 * max(0.4, raw_dyn_rms)
+                if link.empty_rssi is not None:
+                    link.empty_rssi = 0.996 * link.empty_rssi + 0.004 * rssi_clean
+                if v2_metrics:
+                    link.empty_ratio_std = 0.995 * link.empty_ratio_std + 0.005 * ratio_std
                 link.still_no_breath_since = 0.0
             elif (
                 (link.dynamic_smooth < 0.38 and link.breath_energy < 0.16 and link.static_smooth > 0.65)
-                or (link.static_smooth > 3.5 and link.dynamic_smooth < 0.50 and (link.dynamic_smooth / (link.static_smooth + 1e-3)) < 0.075)
+                or (
+                    link.static_smooth > 3.5
+                    and link.dynamic_smooth < 0.50
+                    and (link.dynamic_smooth / (link.static_smooth + 1e-3)) < 0.075
+                )
             ):
-                # Inanimate static object / door-change / bumped-antenna auto-healer:
-                # 1) Small non-breathing object (water bucket / chair): absorbs after 18s.
-                # 2) Huge rigidly frozen offset (e.g. node bumped 2cm = lambda/4 or door opened):
-                #    din/est < 0.075 continuously for 25s (living seated people have din/est >= 0.10-0.25!).
                 req_s = 25.0 if link.static_smooth > 3.5 and link.breath_energy >= 0.16 else 18.0
                 if link.still_no_breath_since == 0.0:
                     link.still_no_breath_since = now
                 elif now - link.still_no_breath_since >= req_s:
                     link.empty_baseline = 0.980 * link.empty_baseline + 0.020 * norm_subs
+                    if link.empty_rssi is not None:
+                        link.empty_rssi = 0.985 * link.empty_rssi + 0.015 * rssi_clean
             else:
                 link.still_no_breath_since = 0.0
 
         link.static_shift = static_rms
         link.static_smooth = 0.80 * link.static_smooth + 0.20 * static_rms
 
+        pj_gate = 0.45 if v2_metrics else 0.60
         phase_weight = 0.20 if link.rssi > -68.0 else 0.05
-        dyn_combined = dyn_rms + phase_weight * max(0.0, phase_jitter - 0.6)
+        dyn_combined = dyn_rms + phase_weight * max(0.0, phase_jitter - pj_gate) + 0.35 * ratio_delta
         link.dynamic_delta = dyn_combined
         link.dynamic_smooth = 0.45 * link.dynamic_smooth + 0.55 * dyn_combined
-        # Short ~2s decaying peak bridges directional lag when a small pet crosses a bidirectional link
         link.recent_din_peak = max(link.dynamic_smooth, link.recent_din_peak * 0.955)
 
         link.delta = max(dyn_combined, static_rms * 0.85)
         link.delta_smooth = max(link.dynamic_smooth, link.static_smooth * 0.85)
 
-        signed_metric = float(np.mean(diff_static[:16]) - np.mean(diff_static[16:])) + 0.5 * float(np.mean(diff_dyn))
         link.delta_hist.append(link.delta)
-        link.mean_hist.append(signed_metric)
-        link.ts_hist.append(now)
+        link.dyn_hist.append(link.dynamic_smooth)
+        link.sub_hist.append(diff_static.astype(np.float32))
+        link.ts_hist.append(t_cap)
 
         if len(link.ts_hist) >= 40 and (link.pkt_count % 5 == 0):
-            self._run_fft_classifier(link)
+            self._run_spectral_classifier(link)
         else:
             self._classify_link(link)
 
-    def _run_fft_classifier(self, link: LinkState) -> None:
+    @staticmethod
+    def _autocorr_at_period(sig: np.ndarray, ts: np.ndarray, period_s: float) -> float:
+        """Normalized autocorrelation at lag = period_s (separates rhythmic breathing from 1/f drift)."""
+        span = float(ts[-1] - ts[0])
+        if period_s <= 0.5 or span < period_s * 1.6 or len(ts) < 24:
+            return 0.0
+        n_uni = max(40, min(220, int(span * 10.0)))
+        t_uni = np.linspace(ts[0], ts[-1], n_uni)
+        dt = float(t_uni[1] - t_uni[0])
+        lag = int(round(period_s / dt))
+        if lag < 2 or lag >= n_uni - 6:
+            return 0.0
+        y = np.interp(t_uni, ts, sig)
+        y = y - np.mean(y)
+        denom = float(np.dot(y, y))
+        if denom < 1e-8:
+            return 0.0
+        a = y[:-lag]
+        b = y[lag:]
+        na = float(np.sqrt(np.dot(a, a)))
+        nb = float(np.sqrt(np.dot(b, b)))
+        if na < 1e-8 or nb < 1e-8:
+            return 0.0
+        return float(np.dot(a, b) / (na * nb))
+
+    def _run_spectral_classifier(self, link: LinkState) -> None:
         ts = np.array(link.ts_hist, dtype=np.float64)
-        span = ts[-1] - ts[0]
-        if span < 2.0:
+        span = float(ts[-1] - ts[0])
+        if span < 2.5:
             self._classify_link(link)
             return
         fs = (len(ts) - 1) / span
@@ -584,39 +871,123 @@ class CsiMeshEngine:
             self._classify_link(link)
             return
 
-        n = min(128, len(ts))
-        t_uni = np.linspace(ts[-1] - min(span, 9.0), ts[-1], n)
-        sig = np.interp(t_uni, ts, np.array(link.mean_hist, dtype=np.float64))
-        sig = sig - np.mean(sig)
-        win = np.hanning(n)
-        spec = np.abs(np.fft.rfft(sig * win)) / (n / 2.0)
-        freqs = np.fft.rfftfreq(n, d=(t_uni[1] - t_uni[0]))
+        # 1) Build stability-weighted subcarrier matrix over active subcarriers (up to 20s window!)
+        t_cut = ts[-1] - min(span, 20.0)
+        start_i = int(np.searchsorted(ts, t_cut))
+        ts_w = ts[start_i:]
+        if len(ts_w) < 30:
+            self._classify_link(link)
+            return
+        t0 = ts_w[0]
+        t_rel = ts_w - t0
+        span_w = float(t_rel[-1])
 
-        mask_ui = (freqs >= 0.1) & (freqs <= 6.5)
-        link.spectrum_freqs = [round(float(f), 2) for f in freqs[mask_ui][::2]]
-        link.spectrum_mags = [round(float(m), 3) for m in spec[mask_ui][::2]]
+        active_idx = np.where(link.sub_weights > 1e-5)[0]
+        if len(active_idx) < 4:
+            active_idx = np.arange(NUM_SUBCARRIERS)
 
-        def band_stats(f_lo: float, f_hi: float) -> Tuple[float, float, float]:
-            m = (freqs >= f_lo) & (freqs <= f_hi)
-            if not np.any(m):
-                return 0.0, 0.0, 0.0
-            vals = spec[m]
-            f_band = freqs[m]
-            idx = int(np.argmax(vals))
-            return float(np.sqrt(np.mean(vals * vals))), float(vals[idx]), float(f_band[idx])
+        X_raw = np.stack(list(link.sub_hist)[start_i:])[:, active_idx].astype(np.float64)
+        w_sqrt = np.sqrt(link.sub_weights[active_idx].astype(np.float64))
+        X = X_raw * w_sqrt[None, :] * math.sqrt(len(active_idx))
 
-        b_rms, b_peak, b_freq = band_stats(0.15, 0.55)
-        w_rms, w_peak, _ = band_stats(0.75, 2.50)
-        f_rms, f_peak, _ = band_stats(2.60, 6.50)
+        # Linear detrend each subcarrier column vs capture time -> removes 1/f drift piling on 13 RPM!
+        t_c = t_rel - np.mean(t_rel)
+        t_var = float(np.dot(t_c, t_c)) + 1e-9
+        X_mean = np.mean(X, axis=0, keepdims=True)
+        X_c = X - X_mean
+        slopes = (t_c @ X_c) / t_var
+        X_dt = X_c - np.outer(t_c, slopes)
 
-        link.breath_energy = b_rms
-        link.breath_rpm = b_freq * 60.0 if b_peak > 0.15 else 0.0
-        link.walk_energy = w_rms
-        link.fast_energy = f_rms
+        # Inter-subcarrier spatial correlation over recent ~1.5s (human Fresnel vs broadband RF noise)
+        n_recent = min(len(X_dt), 36)
+        if n_recent >= 12 and X_dt.shape[1] >= 4:
+            xr = X_dt[-n_recent:]
+            norms = np.linalg.norm(xr, axis=0) + 1e-8
+            xn = xr / norms[None, :]
+            adj_dots = np.abs(np.sum(xn[:, :-1] * xn[:, 1:], axis=0))
+            link.sub_corr = float(np.mean(adj_dots))
+        else:
+            link.sub_corr = 0.0
 
-        fast_mask = (freqs >= 2.5) & (freqs <= 6.5)
-        median_fast = float(np.median(spec[fast_mask]) + 1e-4) if np.any(fast_mask) else 1.0
+        # 2) Fast PCA (32x32 covariance eigendecomposition) aligns opposite-phase subcarriers constructively
+        cov = (X_dt.T @ X_dt) / max(1, len(X_dt) - 1)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        pc1 = X_dt @ eigvecs[:, -1]
+        pc2 = X_dt @ eigvecs[:, -2] if X_dt.shape[1] >= 2 else pc1
+
+        # Normalize PC variance back to per-subcarrier amplitude scale for consistent thresholds
+        inv_scale = 1.0 / math.sqrt(max(1, len(active_idx)))
+        pc1 = pc1 * inv_scale
+        pc2 = pc2 * inv_scale
+
+        # 3) Lomb-Scargle periodogram on irregular capture timestamps (0.30 RPM grid, zero interpolation artifacts!)
+        # Breathing band (0.15..0.55 Hz) on long window (up to 20s)
+        best_b_snr = 0.0
+        best_b_rms = 0.0
+        best_b_peak = 0.0
+        best_b_freq = 0.0
+        best_b_spec = None
+        best_b_pc = pc1
+
+        t_len = float(len(t_rel))
+        for pc_cand in (pc1, pc2):
+            if float(np.std(pc_cand)) < 1e-6:
+                continue
+            pg_b = lombscargle(t_rel, pc_cand, _BREATH_ANG_FREQS, precenter=True, normalize=False)
+            amp_b = np.sqrt(np.maximum(0.0, 4.0 * pg_b / t_len))
+            med_b = float(np.median(amp_b)) + 1e-4
+            idx_b = int(np.argmax(amp_b))
+            pk_b = float(amp_b[idx_b])
+            snr_b = pk_b / med_b
+            if snr_b > best_b_snr:
+                best_b_snr = snr_b
+                best_b_rms = float(np.sqrt(np.mean(amp_b * amp_b)))
+                best_b_peak = pk_b
+                best_b_freq = float(_BREATH_FREQS[idx_b])
+                best_b_spec = amp_b
+                best_b_pc = pc_cand
+
+        if best_b_spec is None:
+            best_b_spec = np.zeros_like(_BREATH_FREQS)
+
+        # Validate rhythmic breathing via autocorrelation at lag = 1 / f_peak
+        acorr = self._autocorr_at_period(best_b_pc, t_rel, 1.0 / best_b_freq) if best_b_freq > 0.1 else 0.0
+        link.breath_energy = best_b_rms
+        link.breath_snr = round(best_b_snr, 2)
+        link.breath_acorr = round(acorr, 2)
+
+        # Strict quality gate for raw RPM (also gated by PERSON_STILL state in _classify_link!)
+        if span_w >= 7.5 and best_b_peak >= 0.14 and best_b_snr >= 2.8 and acorr >= 0.22:
+            link.raw_breath_rpm = best_b_freq * 60.0
+        else:
+            link.raw_breath_rpm = 0.0
+
+        # 4) Walking / Fast / Fan bands on snappy recent <=8s slice of PC1
+        t_mot_cut = t_rel[-1] - min(span_w, 8.0)
+        m_i = int(np.searchsorted(t_rel, t_mot_cut))
+        t_m = t_rel[m_i:]
+        pc1_m = pc1[m_i:]
+        if len(t_m) >= 24 and float(np.std(pc1_m)) >= 1e-6:
+            pg_m = lombscargle(t_m, pc1_m, _MOTION_ANG_FREQS, precenter=True, normalize=False)
+            amp_m = np.sqrt(np.maximum(0.0, 4.0 * pg_m / float(len(t_m))))
+        else:
+            amp_m = np.zeros_like(_MOTION_FREQS)
+
+        w_mask = (_MOTION_FREQS >= 0.75) & (_MOTION_FREQS <= 2.50)
+        f_mask = (_MOTION_FREQS >= 2.60) & (_MOTION_FREQS <= 6.50)
+        w_vals = amp_m[w_mask]
+        f_vals = amp_m[f_mask]
+        link.walk_energy = float(np.sqrt(np.mean(w_vals * w_vals))) if len(w_vals) else 0.0
+        link.fast_energy = float(np.sqrt(np.mean(f_vals * f_vals))) if len(f_vals) else 0.0
+        f_peak = float(np.max(f_vals)) if len(f_vals) else 0.0
+        median_fast = float(np.median(f_vals) + 1e-4) if len(f_vals) else 1.0
         link.fan_score = f_peak / median_fast
+
+        # Combined UI spectrum (0.15..6.5 Hz)
+        ui_f = np.concatenate([_BREATH_FREQS[::4], _MOTION_FREQS[::2]])
+        ui_m = np.concatenate([best_b_spec[::4], amp_m[::2]])
+        link.spectrum_freqs = [round(float(f), 2) for f in ui_f]
+        link.spectrum_mags = [round(float(m), 3) for m in ui_m]
 
         self._classify_link(link)
 
@@ -625,39 +996,48 @@ class CsiMeshEngine:
         b_thresh = float(self.store["settings"].get("breath_threshold", 0.40)) * 0.38
         pet_sens = float(self.store["settings"].get("pet_sensitivity", 1.0))
 
+        # Default: suppress breath_rpm unless state is confirmed PERSON_STILL
+        link.breath_rpm = 0.0
+
         if link.fan_score > 11.5 and link.walk_energy < b_thresh * 1.4 and link.static_smooth < thresh * 0.9:
             link.classification = "FAN_NOISE"
             return
 
-        pet_dyn_lo = (thresh * 0.42) / max(0.4, pet_sens)
-        if (
-            link.dynamic_smooth >= pet_dyn_lo
-            and link.static_smooth < 1.15
-            and (link.fast_energy > max(0.11, link.walk_energy * 1.18) or (link.dynamic_smooth >= 1.05 and link.static_smooth >= 0.28))
-        ):
-            link.classification = "PET"
-            return
-
-        # Seated-aware moving promotion: high static mass (seated person at table) requires true walking,
-        # not minor arm/iPad fidgets, while empty links react quickly to someone walking in.
         if link.static_smooth >= 1.5:
             move_din_req = min(2.35, max(thresh * 1.0, 0.14 * link.static_smooth + 1.30))
             if (
                 link.dynamic_smooth >= move_din_req
-                or (link.dynamic_smooth >= 1.55 and link.walk_energy >= 0.36 and (link.dynamic_smooth / (link.static_smooth + 1.0)) >= 0.25)
+                or (
+                    link.dynamic_smooth >= 1.55
+                    and link.walk_energy >= 0.36
+                    and (link.dynamic_smooth / (link.static_smooth + 1.0)) >= 0.25
+                )
             ):
                 link.classification = "PERSON_MOVING"
                 return
         else:
-            if link.dynamic_smooth >= thresh * 0.80 or (link.walk_energy >= max(0.24, b_thresh * 1.6) and link.dynamic_smooth >= thresh * 0.58):
+            if (
+                link.dynamic_smooth >= thresh * 0.80
+                or (
+                    link.walk_energy >= max(0.24, b_thresh * 1.6)
+                    and max(link.dynamic_smooth, link.recent_din_peak * 0.85) >= thresh * 0.58
+                )
+            ):
                 link.classification = "PERSON_MOVING"
                 return
 
         if (
             link.static_smooth >= max(0.95, thresh * 0.60)
-            or (link.breath_energy >= max(0.24, b_thresh * 1.40) and link.static_smooth >= 0.45 and link.breath_energy > link.fast_energy * 1.35 and link.rssi > -72.0)
+            or (
+                link.breath_energy >= max(0.22, b_thresh * 1.30)
+                and link.breath_snr >= 2.8
+                and link.static_smooth >= 0.40
+                and link.breath_energy > link.fast_energy * 1.35
+                and link.rssi > -74.0
+            )
         ):
             link.classification = "PERSON_STILL"
+            link.breath_rpm = link.raw_breath_rpm
             return
 
         link.classification = "EMPTY"
@@ -695,10 +1075,16 @@ class CsiMeshEngine:
             dev.rssi_hist.append(max(dev.rssi_by_node.values()))
         dev.last_seen = now
 
+    # ========================================================================
+    # Wall-Aware Grid Cache + Woodbury Tikhonov RTI Precomputation
+    # ========================================================================
     def _ensure_grid_cache(self) -> Tuple[np.ndarray, np.ndarray]:
         rw = float(self.store["room"]["width_m"])
         rh = float(self.store["room"]["height_m"])
         nodes_cfg = self.store["nodes"]
+        walls = self.store.get("walls", [])
+        att_pts = self.store.get("attenuation_points", [])
+
         key = (
             rw,
             rh,
@@ -707,6 +1093,11 @@ class CsiMeshEngine:
                 for nid in (0, 1, 2, 3)
                 if str(nid) in nodes_cfg
             ),
+            tuple(
+                (round(float(w["x1"]), 2), round(float(w["y1"]), 2), round(float(w["x2"]), 2), round(float(w["y2"]), 2))
+                for w in walls
+            ),
+            len(att_pts),
         )
         if key == self._grid_cache_key and self._gx is not None and self._gy is not None:
             return self._gx, self._gy
@@ -722,25 +1113,143 @@ class CsiMeshEngine:
 
         self._edge_w_cache.clear()
         self._edge_geom_cache.clear()
-        for a in range(4):
-            for b in range(a + 1, 4):
-                p1, p2 = nodes_cfg.get(str(a)), nodes_cfg.get(str(b))
-                if not p1 or not p2:
-                    continue
-                x1, y1 = float(p1["x"]), float(p1["y"])
-                x2, y2 = float(p2["x"]), float(p2["y"])
-                llen = math.hypot(x2 - x1, y2 - y1)
-                if llen < 0.2:
-                    continue
-                d1 = np.sqrt((gx - x1) ** 2 + (gy - y1) ** 2)
-                d2 = np.sqrt((gx - x2) ** 2 + (gy - y2) ** 2)
-                excess = np.maximum(0.0, (d1 + d2) - llen)
-                sigma = max(0.32, min(0.85, 0.14 * llen))
-                self._edge_w_cache[(a, b)] = np.exp(-excess / sigma)
-                self._edge_geom_cache[(a, b)] = (x1, y1, x2, y2, llen, sigma)
+        self._edge_base_rn.clear()
+
+        px_flat = gx.ravel().astype(np.float32)
+        py_flat = gy.ravel().astype(np.float32)
+        n_pix = len(px_flat)
+
+        # Build Wall-Aware spatial covariance C_x (1200x1200) for Woodbury Tikhonov RTI
+        dx_mat = px_flat[:, None] - px_flat[None, :]
+        dy_mat = py_flat[:, None] - py_flat[None, :]
+        dist_mat = np.sqrt(dx_mat * dx_mat + dy_mat * dy_mat)
+        delta_c = 0.78  # Human-scale spatial correlation radius (m)
+        C_x = np.exp(-dist_mat / delta_c).astype(np.float32)
+
+        # Attenuate spatial correlation across drawn walls so energy doesn't bleed across rooms
+        # Only consider interior walls (skip exact room-perimeter borders to save cycles)
+        for w in walls:
+            wx1, wy1, wx2, wy2 = float(w["x1"]), float(w["y1"]), float(w["x2"]), float(w["y2"])
+            wlen = math.hypot(wx2 - wx1, wy2 - wy1)
+            if wlen < 0.25:
+                continue
+            # Vectorized segment straddle test: side of wall line
+            o_wall = (wx2 - wx1) * (py_flat - wy1) - (wy2 - wy1) * (px_flat - wx1)
+            opp_side = (o_wall[:, None] * o_wall[None, :]) < -1e-6
+            if not np.any(opp_side):
+                continue
+            # Only test pairs within 2.5m (beyond that exp(-d/delta_c) is already tiny)
+            cand = opp_side & (dist_mat < 2.6)
+            ri, ci = np.where(cand)
+            if len(ri) == 0:
+                continue
+            ax, ay = px_flat[ri], py_flat[ri]
+            bx, by = px_flat[ci], py_flat[ci]
+            o3 = (bx - ax) * (wy1 - ay) - (by - ay) * (wx1 - ax)
+            o4 = (bx - ax) * (wy2 - ay) - (by - ay) * (wx2 - ax)
+            hit = (o3 * o4) < -1e-6
+            if np.any(hit):
+                C_x[ri[hit], ci[hit]] *= 0.18
+
+        W_rows = []
+        tikh_pairs: List[Tuple[int, int]] = []
+        for a, b in CANONICAL_EDGES:
+            p1, p2 = nodes_cfg.get(str(a)), nodes_cfg.get(str(b))
+            if not p1 or not p2:
+                continue
+            x1, y1 = float(p1["x"]), float(p1["y"])
+            x2, y2 = float(p2["x"]), float(p2["y"])
+            llen = math.hypot(x2 - x1, y2 - y1)
+            if llen < 0.2:
+                continue
+
+            # Wall- & Attenuation-Aware Fresnel width & noise variance prior
+            n_walls = _count_walls_crossed(x1, y1, x2, y2, walls)
+            excess_db_near = 0.0
+            if att_pts:
+                near_vals = []
+                for pt in att_pts:
+                    d_ex = max(0.0, math.hypot(float(pt["x"]) - x1, float(pt["y"]) - y1)
+                               + math.hypot(float(pt["x"]) - x2, float(pt["y"]) - y2) - llen)
+                    if d_ex < 0.8:
+                        near_vals.append(float(pt.get("excess_db", 0.0)))
+                if near_vals:
+                    excess_db_near = float(np.mean(near_vals))
+
+            sigma = max(0.32, min(0.95, 0.14 * llen + 0.06 * n_walls + 0.01 * min(15.0, excess_db_near)))
+            d1 = np.sqrt((gx - x1) ** 2 + (gy - y1) ** 2)
+            d2 = np.sqrt((gx - x2) ** 2 + (gy - y2) ** 2)
+            excess = np.maximum(0.0, (d1 + d2) - llen)
+            w_grid = np.exp(-excess / sigma).astype(np.float32)
+
+            self._edge_w_cache[(a, b)] = w_grid
+            self._edge_geom_cache[(a, b)] = (x1, y1, x2, y2, llen, sigma)
+            self._edge_base_rn[(a, b)] = 1.0 + 0.35 * n_walls + 0.03 * min(15.0, excess_db_near)
+
+            # C_x-norm normalization: makes G = W C_x W^T a dimensionless correlation matrix (diag == 1.0)
+            # so alpha is scale-invariant across any room size and peak(x_hat) matches unit edge energy ~1.0!
+            w_flat = w_grid.ravel().astype(np.float32)
+            cw = C_x @ w_flat
+            cx_norm = float(math.sqrt(max(1e-6, float(np.dot(w_flat, cw)))))
+            w_norm = w_flat / cx_norm
+            W_rows.append(w_norm)
+            tikh_pairs.append((a, b))
+
+        if W_rows:
+            W_mat = np.stack(W_rows, axis=0).astype(np.float32)  # (M, 1200)
+            B_raw = (C_x @ W_mat.T).astype(np.float32)           # (1200, M)
+            G_raw = (W_mat @ B_raw).astype(np.float32)           # (M, M), diag == 1.0
+            # Calibrate B so an isolated unit edge y=1 with alpha=0.55 peaks at ~1.0 (matching m_cov scale)
+            col_peaks = np.max(B_raw, axis=0)
+            mean_peak = float(np.mean(col_peaks)) if len(col_peaks) else 1.0
+            gain = 1.55 / max(0.25, mean_peak)
+            self._tikh_B = (B_raw * gain).astype(np.float32)
+            self._tikh_G = G_raw
+            self._tikh_pairs = tikh_pairs
+        else:
+            self._tikh_B = None
+            self._tikh_G = None
+            self._tikh_pairs = []
 
         self._grid_cache_key = key
         return gx, gy
+
+    def _solve_tikhonov_field(
+        self,
+        edge_vals: Dict[Tuple[int, int], float],
+        edge_rn: Dict[Tuple[int, int], float],
+        alpha: float = 0.55,
+    ) -> np.ndarray:
+        """Woodbury dual Tikhonov / VRTI reconstruction (M<=6 -> microsecond 6x6 solve)."""
+        if self._tikh_B is None or self._tikh_G is None or not self._tikh_pairs:
+            return np.zeros((GRID_H, GRID_W), dtype=np.float32)
+
+        act_idx = []
+        y_vec = []
+        rn_vec = []
+        for idx, pair in enumerate(self._tikh_pairs):
+            if pair in edge_vals:
+                act_idx.append(idx)
+                y_vec.append(float(edge_vals[pair]))
+                rn_vec.append(float(edge_rn.get(pair, 1.0)))
+
+        if not act_idx:
+            return np.zeros((GRID_H, GRID_W), dtype=np.float32)
+
+        y = np.array(y_vec, dtype=np.float64)
+        if float(np.max(y)) < 1e-4:
+            return np.zeros((GRID_H, GRID_W), dtype=np.float32)
+
+        G_sub = self._tikh_G[np.ix_(act_idx, act_idx)].astype(np.float64)
+        R_diag = np.diag(np.array(rn_vec, dtype=np.float64) * alpha)
+        B_sub = self._tikh_B[:, act_idx].astype(np.float64)
+        try:
+            dual_w = np.linalg.solve(G_sub + R_diag, y)
+            x_hat = B_sub @ dual_w
+        except np.linalg.LinAlgError:
+            x_hat = B_sub @ (y / (np.diag(G_sub) + alpha))
+
+        return np.maximum(0.0, x_hat).reshape((GRID_H, GRID_W)).astype(np.float32)
 
     def _update_ble_positions(self, now: float) -> None:
         stale = [m for m, d in self.ble_devices.items() if now - d.last_seen > 16.0]
@@ -762,7 +1271,6 @@ class CsiMeshEngine:
                     del dev.rssi_by_node[nid]
                     dev.ts_by_node.pop(nid, None)
                     continue
-                # Reject weak noise-floor readings (<-86 dBm) that push trilateration out to far walls
                 if rssi < -86.0:
                     continue
                 nc = nodes_cfg.get(str(nid))
@@ -788,7 +1296,6 @@ class CsiMeshEngine:
                 raw_y = max(0.3, min(rh - 0.3, ny + math.sin(ang) * r))
             else:
                 err = np.zeros_like(bgx)
-                # Regularize gently toward the strongest-RSSI node to break 2-node mirror ambiguity
                 sx, sy, _, _ = obs[0]
                 err += 0.06 * ((bgx - sx) ** 2 + (bgy - sy) ** 2)
                 for nx, ny, dist, _ in obs:
@@ -799,7 +1306,6 @@ class CsiMeshEngine:
                 raw_x = float(bgx[idx])
                 raw_y = float(bgy[idx])
 
-            # Smooth 2D BLE position with EMA so markers don't jitter across the floorplan
             if dev.est_x is None or dev.est_y is None:
                 dev.est_x = round(raw_x, 2)
                 dev.est_y = round(raw_y, 2)
@@ -850,12 +1356,13 @@ class CsiMeshEngine:
         return filtered
 
     # ========================================================================
-    # Coverage-Normalized 6-Edge RTI + Microwave Filter + 2D Kalman + ML + 24h Traffic
+    # Wall-Aware Tikhonov/VRTI + CLEAN + 4x4 Kalman + Hungarian + Active ML/BLE Fusion
     # ========================================================================
     def _compute_rti_and_fusion(self, now: float) -> None:
         rw = float(self.store["room"]["width_m"])
         rh = float(self.store["room"]["height_m"])
         nodes_cfg = self.store["nodes"]
+        walls = self.store.get("walls", [])
         thresh = float(self.store["settings"].get("motion_threshold", 1.8))
         pet_sens = float(self.store["settings"].get("pet_sensitivity", 1.0))
 
@@ -865,7 +1372,7 @@ class CsiMeshEngine:
             l for l in self.links.values() if (now - l.last_ts) < 5.0 and l.empty_baseline is not None
         ]
 
-        # 1) SNR-weighted undirected edge fusion across all up-to-6 quadrilateral edges (9 directed links)
+        # 1) SNR-weighted undirected edge fusion across all up-to-6 edges (9 directed links)
         edge_groups: Dict[Tuple[int, int], List[LinkState]] = {}
         for l in active_links:
             pair = (min(l.tx_node, l.rx_node), max(l.tx_node, l.rx_node))
@@ -874,14 +1381,15 @@ class CsiMeshEngine:
         m_num = np.zeros((GRID_H, GRID_W), dtype=np.float32)
         s_num = np.zeros((GRID_H, GRID_W), dtype=np.float32)
         p_num = np.zeros((GRID_H, GRID_W), dtype=np.float32)
-        # Coverage denominator normalizes overlapping Fresnel ellipses at node vertices (eliminates corner clones!)
         w_den = np.full((GRID_H, GRID_W), 0.95, dtype=np.float32)
 
         edge_info: List[Dict[str, Any]] = []
         edge_metrics_ml: Dict[Tuple[int, int], Dict[str, float]] = {}
         classified_edges: List[Tuple[Tuple[int, int], str, float, float, float, float, float, float, float, float]] = []
+        edge_rn_map: Dict[Tuple[int, int], float] = {}
+        edge_m_vals: Dict[Tuple[int, int], float] = {}
+        edge_s_vals: Dict[Tuple[int, int], float] = {}
 
-        # Microwave / broadband 2.4 GHz interference detector counters
         edges_high_din = 0
         edges_high_pj = 0
         edge_pjs: List[float] = []
@@ -898,7 +1406,6 @@ class CsiMeshEngine:
             if link_len < 0.2:
                 continue
 
-            # SNR weight per directed link: e.g. -52 dBm gets ~20x weight of noisy -84 dBm!
             snr_ws = np.array([math.exp(max(-35.0, min(20.0, l.rssi + 75.0)) / 9.0) for l in group], dtype=np.float64)
             snr_ws /= float(np.sum(snr_ws)) + 1e-9
 
@@ -908,12 +1415,26 @@ class CsiMeshEngine:
             wk_avg = float(sum(w * l.walk_energy for w, l in zip(snr_ws, group)))
             fs_avg = float(sum(w * l.fast_energy for w, l in zip(snr_ws, group)))
             pj_avg = float(sum(w * l.phase_jitter for w, l in zip(snr_ws, group)))
+            sc_avg = float(sum(w * l.sub_corr for w, l in zip(snr_ws, group)))
+            br_snr_max = float(max(l.breath_snr for l in group))
+            ratio_avg = float(sum(w * l.ratio_std for w, l in zip(snr_ws, group)))
             pj_mean_raw = float(sum(l.phase_jitter for l in group) / len(group))
             edge_pjs.append(pj_mean_raw)
+
+            # Bidirectional asymmetry (0 on unidirectional router links; detects unilateral radio glitches)
+            bidir_asym = abs(group[0].dynamic_smooth - group[1].dynamic_smooth) if len(group) >= 2 else 0.0
+
+            # Dynamic noise variance R_n for Tikhonov weighting (higher for weak RSSI / router / walls)
+            best_rssi = max(l.rssi for l in group)
+            snr_penalty = 1.0 + max(0.0, (-60.0 - best_rssi) / 14.0)
+            router_penalty = 1.25 if a_id == 0 else 1.0
+            edge_rn_map[(a_id, b_id)] = self._edge_base_rn.get((a_id, b_id), 1.0) * snr_penalty * router_penalty
 
             edge_metrics_ml[(a_id, b_id)] = {
                 "est": est_avg, "din": din_avg, "breath": br_avg,
                 "walk": wk_avg, "fast": fs_avg, "pj": pj_avg,
+                "sub_corr": sc_avg, "bidir_asym": bidir_asym,
+                "breath_snr": br_snr_max, "ratio_std": ratio_avg,
             }
 
             if din_avg >= max(2.4, thresh * 1.35):
@@ -922,33 +1443,26 @@ class CsiMeshEngine:
                 edges_high_pj += 1
 
             classes = [l.classification for l in group]
-            rpms = [l.breath_rpm for l in group if l.breath_rpm > 6.0]
+            rpms = [l.breath_rpm for l in group if l.classification == "PERSON_STILL" and l.breath_rpm > 6.0]
             rpm = float(np.median(rpms)) if rpms else 0.0
 
-            # Seated-aware edge moving classification
             if est_avg >= 1.5:
                 move_din_req = min(2.35, max(thresh * 1.0, 0.14 * est_avg + 1.30))
-                is_moving = (din_avg >= move_din_req) or (din_avg >= 1.55 and wk_avg >= 0.36 and (din_avg / (est_avg + 1.0)) >= 0.25)
+                is_moving = (din_avg >= move_din_req) or (
+                    din_avg >= 1.55 and wk_avg >= 0.36 and (din_avg / (est_avg + 1.0)) >= 0.25
+                )
             else:
                 is_moving = (din_avg >= thresh * 0.80) or (din_avg >= thresh * 0.58 and wk_avg >= 0.24)
 
-            # Bidirectional low-mass PET detector (bridges ~1-2s directional lag & rejects single-link C3 noise!)
             dins = [l.dynamic_smooth for l in group]
             eff_dins = [max(l.dynamic_smooth, l.recent_din_peak) for l in group]
             ests = [l.static_smooth for l in group]
             max_din = max(dins)
-            is_pet = False
-            if not is_moving and est_avg < 1.15:
-                pet_scale = 1.0 / max(0.5, pet_sens)
-                if len(group) >= 2:
-                    if max_din >= 1.05 * pet_scale and min(eff_dins) >= 0.50 * pet_scale and max(ests) >= 0.30:
-                        is_pet = True
-                elif din_avg >= 0.90 * pet_scale and fs_avg > max(0.12, wk_avg * 1.20):
-                    is_pet = True
+            is_pet = False  # Pet detection disabled
 
             is_still = (not is_moving) and (not is_pet) and (
                 est_avg >= max(0.95, thresh * 0.60)
-                or (br_avg >= 0.24 and est_avg >= 0.45 and br_avg > fs_avg * 1.35)
+                or (br_avg >= 0.22 and br_snr_max >= 2.8 and est_avg >= 0.40 and br_avg > fs_avg * 1.35)
             )
 
             if is_moving:
@@ -970,7 +1484,6 @@ class CsiMeshEngine:
         active_pairs_this_tick: List[Tuple[int, int]] = []
 
         for (a_id, b_id), edge_cls, est_avg, din_avg, max_din, rpm, x1, y1, x2, y2 in classified_edges:
-            # Suppress distant human-motion sidelobe pet alerts when >=3 edges are strongly moving
             if edge_cls == "PET" and n_moving_edges >= 3:
                 edge_cls = "EMPTY"
 
@@ -980,7 +1493,6 @@ class CsiMeshEngine:
                 continue
             active_pairs_this_tick.append(pair)
 
-            # Empty edges naturally dilute overlapping corners in w_den
             w_den += weight * (1.20 if edge_cls in ("EMPTY", "FAN_NOISE") else 1.0)
             val_m_raw = 0.0
             val_s_raw = 0.0
@@ -996,21 +1508,22 @@ class CsiMeshEngine:
 
             self._edge_ema_m[pair] = 0.35 * self._edge_ema_m.get(pair, 0.0) + 0.65 * val_m_raw
             self._edge_ema_s[pair] = 0.55 * self._edge_ema_s.get(pair, 0.0) + 0.45 * val_s_raw
+            edge_m_vals[pair] = self._edge_ema_m[pair]
+            edge_s_vals[pair] = self._edge_ema_s[pair]
 
             edge_info.append({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "cls": edge_cls, "rpm": rpm, "est": est_avg})
 
-        # 2) Run Block 2 ML recorder & live scene inference
-        ble_nearby_cnt = sum(1 for d in self.ble_devices.values() if d.est_dist_m is not None and d.est_dist_m < 6.0)
-        self.ml.tick(edge_metrics_ml, ble_nearby_cnt, now)
-
-        # 3) Broadband 2.4 GHz RF Interference (Microwave) detector
-        # Requires true broadband phase-jitter spike across >=4 edges + high din across >=80% edges sustained >=0.3s
+        # 2) Broadband 2.4 GHz RF Interference (Microwave) score + ML v2 tick
         n_edges = len(edge_groups)
         frac_din = (edges_high_din / n_edges) if n_edges > 0 else 0.0
         frac_pj = (edges_high_pj / n_edges) if n_edges > 0 else 0.0
         med_pj = float(np.median(edge_pjs)) if edge_pjs else 0.0
-        ml_micro = (self.ml.pred_label == "microwave" and self.ml.pred_confidence >= 0.65)
         self.rf_interference_score = round(min(1.0, frac_din * 0.45 + frac_pj * 0.55), 2)
+
+        ble_nearby_cnt = sum(1 for d in self.ble_devices.values() if d.est_dist_m is not None and d.est_dist_m < 6.0)
+        self.ml.tick(edge_metrics_ml, ble_nearby_cnt, now, rf_score=self.rf_interference_score)
+
+        ml_micro = (self.ml.pred_label == "microwave" and self.ml.pred_confidence >= 0.65)
         if (n_edges >= 4 and frac_din >= 0.80 and edges_high_pj >= 4 and med_pj >= 0.55) or ml_micro:
             self._rf_int_streak += 1
             if self._rf_int_streak >= 3 or ml_micro:
@@ -1021,16 +1534,21 @@ class CsiMeshEngine:
             if now > self.rf_interference_until:
                 self.rf_interference = False
 
-        # 4) Coverage-normalized RTI fields
-        m_net = m_num / w_den
-        s_net = s_num / w_den
+        # 3) Hybrid Wall-Aware Tikhonov/VRTI + Coverage-Normalized RTI fields
+        m_tikh = self._solve_tikhonov_field(edge_m_vals, edge_rn_map, alpha=0.55)
+        s_tikh = self._solve_tikhonov_field(edge_s_vals, edge_rn_map, alpha=0.55)
+        m_cov = m_num / w_den
+        s_cov = s_num / w_den
         p_net = p_num / w_den
+
+        # Blend Tikhonov (wall-aware & SNR-optimal) with coverage-normalized Fresnel field
+        m_net = 0.60 * m_tikh + 0.40 * m_cov
+        s_net = 0.60 * s_tikh + 0.40 * s_cov
 
         self.motion_map = 0.35 * self.motion_map + 0.65 * m_net
         self.still_map = 0.55 * self.still_map + 0.45 * s_net
         self.pet_map = 0.25 * self.pet_map + 0.75 * p_net
 
-        # Unified human presence field & clean smooth heatmaps (single cutoff; no double-gamma dimming)
         human_map = np.maximum(self.motion_map, self.still_map) + 0.20 * np.minimum(self.motion_map, self.still_map)
         vis_field = np.maximum(human_map, self.pet_map)
         vis_clean = np.maximum(0.0, vis_field - 0.16)
@@ -1038,22 +1556,31 @@ class CsiMeshEngine:
         vis_sharp = np.power(np.clip(vis_clean / peak_vis, 0.0, 1.0), 1.15)
         self.heatmap = 0.40 * self.heatmap + 0.60 * vis_sharp
 
-        # Motion-only heatmap: responsive to real walking without crushing mid-range movement
         m_clean = np.maximum(0.0, self.motion_map - 0.18)
         peak_m = max(0.65, float(np.max(m_clean)))
         m_sharp = np.power(np.clip(m_clean / peak_m, 0.0, 1.0), 1.15)
         self.motion_heatmap = 0.35 * self.motion_heatmap + 0.65 * m_sharp
 
-        # 5) Predict existing Kalman tracks forward
+        # 4) Predict existing 4x4 Kalman tracks forward (wall-safe)
         for tr in self.tracks.values():
-            tr.predict(now, rw, rh)
+            tr.predict(now, rw, rh, walls=walls)
 
-        # 6) Extract targets via iterative CLEAN Deconvolution (explain-and-subtract per edge)
-        # Eliminates opposite-endpoint double counting (e.g. walking N2<->N3 spawning clones on both N2 and N3!)
+        # 5) Iterative CLEAN Deconvolution over hybrid Wall-Aware Tikhonov + Fresnel fields
         detections: List[Tuple[float, float, str, float, float]] = []
-        if not self.rf_interference:
+        ml_empty_veto = (
+            self.ml.model is not None
+            and self.ml.pred_label == "empty"
+            and self.ml.pred_confidence >= 0.88
+            and max((l.dynamic_smooth for l in active_links), default=0.0) < thresh * 0.65
+        )
+        if not self.rf_interference and not ml_empty_veto:
             rem_m = {pair: self._edge_ema_m.get(pair, 0.0) for pair in active_pairs_this_tick}
             rem_s = {pair: self._edge_ema_s.get(pair, 0.0) for pair in active_pairs_this_tick}
+            ml_multi_boost = (
+                self.ml.model is not None
+                and self.ml.pred_label == "multi_people"
+                and self.ml.pred_confidence >= 0.78
+            )
 
             for it in range(4):
                 cm_num = np.zeros((GRID_H, GRID_W), dtype=np.float32)
@@ -1063,13 +1590,15 @@ class CsiMeshEngine:
                         cm_num += edge_w_map[pair] * rem_m[pair]
                     if rem_s[pair] > 0.05:
                         cs_num += edge_w_map[pair] * rem_s[pair]
-                cm_field = cm_num / w_den
-                cs_field = cs_num / w_den
-                # Prioritize real active motion (1.25x) so a walking person is never hijacked by a static offset
+
+                cm_tikh = self._solve_tikhonov_field(rem_m, edge_rn_map, alpha=0.55)
+                cs_tikh = self._solve_tikhonov_field(rem_s, edge_rn_map, alpha=0.55)
+                cm_field = 0.55 * cm_tikh + 0.45 * (cm_num / w_den)
+                cs_field = 0.55 * cs_tikh + 0.45 * (cs_num / w_den)
                 ch_field = np.maximum(cm_field * 1.25, cs_field) + 0.15 * np.minimum(cm_field, cs_field)
 
                 peak_val = float(np.max(ch_field))
-                min_req = 0.36 if it == 0 else 0.38
+                min_req = 0.36 if it == 0 else (0.31 if (it == 1 and ml_multi_boost) else 0.38)
                 if peak_val < min_req:
                     break
 
@@ -1088,7 +1617,6 @@ class CsiMeshEngine:
                 sv = float(cs_field[r, c])
                 is_mov_det = (mv >= 0.22 and mv >= sv * 0.72)
 
-                # Consume RF edges passing through this target so the far endpoint cannot spawn a duplicate
                 full_cut = 0.28 if is_mov_det else 0.36
                 part_cut = 0.14 if is_mov_det else 0.16
                 for pair in active_pairs_this_tick:
@@ -1108,17 +1636,13 @@ class CsiMeshEngine:
                     else:
                         near_rpms = [
                             e["rpm"] for e in edge_info
-                            if e["rpm"] > 6.0 and math.hypot(px - 0.5 * (e["x1"] + e["x2"]), py - 0.5 * (e["y1"] + e["y2"])) < 4.0
+                            if e["cls"] == "PERSON_STILL" and e["rpm"] > 6.0
+                            and math.hypot(px - 0.5 * (e["x1"] + e["x2"]), py - 0.5 * (e["y1"] + e["y2"])) < 4.0
                         ]
                         rpm = round(float(np.median(near_rpms)), 1) if near_rpms else 0.0
                         detections.append((px, py, "PERSON_STILL", min(1.0, peak_val / 1.1), rpm))
 
-            for px, py, val, _ri, _ci in self._extract_peaks(self.pet_map, gx, gy, min_val=0.22, min_sep_m=1.8, max_peaks=2):
-                if any(math.hypot(px - dx, py - dy) < 1.60 for dx, dy, _, _, _ in detections):
-                    continue
-                detections.append((px, py, "PET", min(1.0, val / 0.85), 0.0))
-
-            # Known BLE devices (person or pet collar)
+            # Known BLE devices (person or pet collar) if not already covered by CSI
             known_cfg = self.store.get("known_ble", {})
             for mac, dev in self.ble_devices.items():
                 if mac not in known_cfg or dev.est_x is None or dev.est_y is None:
@@ -1126,88 +1650,103 @@ class CsiMeshEngine:
                 if dev.est_dist_m is not None and dev.est_dist_m > 6.0:
                     continue
                 kb = known_cfg[mac]
-                ble_kind = "PET" if kb.get("kind") == "pet" else "PERSON_STILL"
+                ble_kind = "PERSON_STILL"
                 if not any(math.hypot(dev.est_x - dx, dev.est_y - dy) < 1.8 for dx, dy, _, _, _ in detections):
                     detections.append((dev.est_x, dev.est_y, ble_kind, 0.55, 0.0))
 
-        # 7) Two-pass Track Association (prevents spawning a clone when walking across a 3.6m node corridor!)
+        # 6) Globally Optimal Hungarian Assignment with Mahalanobis + Wall-Crossing Cost
         used_tracks = set()
         matched_det_indices = set()
         has_moving_det = any(k == "PERSON_MOVING" for _, _, k, _, _ in detections)
-        still_req_hits = 12 if has_moving_det else 4  # Suppress 0.5-0.8s static walking-wake behind a mover
+        still_req_hits = 12 if has_moving_det else 4
 
-        # Pass 1: Tight spatial match (< 2.4 m)
-        for idx, (px, py, kind, conf, rpm) in enumerate(detections):
-            best_tid = None
-            best_d = 2.4
-            for tid, tr in self.tracks.items():
-                if tid in used_tracks:
+        track_ids = list(self.tracks.keys())
+        if detections and track_ids:
+            BIG = 1e6
+            cost = np.full((len(detections), len(track_ids)), BIG, dtype=np.float64)
+            for i, (px, py, kind, _conf, _rpm) in enumerate(detections):
+                max_gate = 2.6 if kind == "PET" else 4.4
+                for j, tid in enumerate(track_ids):
+                    tr = self.tracks[tid]
+                    if (tr.kind == "PET") != (kind == "PET"):
+                        continue
+                    d_euc = math.hypot(px - tr.x, py - tr.y)
+                    if d_euc > max_gate:
+                        continue
+                    d_maha = tr.mahalanobis_dist(px, py)
+                    wall_pen = 3.5 * _count_walls_crossed(tr.x, tr.y, px, py, walls)
+                    total_c = 0.65 * d_euc + 0.35 * min(6.0, d_maha) + wall_pen
+                    if total_c < max_gate + 1.8:
+                        cost[i, j] = total_c
+
+            row_ind, col_ind = linear_sum_assignment(cost)
+            for i, j in zip(row_ind, col_ind):
+                if cost[i, j] >= BIG * 0.5:
                     continue
-                if (tr.kind == "PET") != (kind == "PET"):
-                    continue
-                d = math.hypot(px - tr.x, py - tr.y)
-                if d < best_d:
-                    best_d = d
-                    best_tid = tid
-            if best_tid is not None:
-                tr = self.tracks[best_tid]
+                px, py, kind, conf, rpm = detections[i]
+                tid = track_ids[j]
+                tr = self.tracks[tid]
                 tr.kind = kind
-                tr.update(px, py, now, rw, rh, still_req_hits=still_req_hits)
+                tr.update(px, py, now, rw, rh, still_req_hits=still_req_hits, walls=walls)
                 tr.confidence = round(conf, 2)
                 tr.zone = self._lookup_zone(tr.x, tr.y)
-                tr.breath_rpm = rpm if rpm > 0 else tr.breath_rpm
+                tr.breath_rpm = rpm if (kind == "PERSON_STILL" and rpm > 0) else 0.0
                 tr.ble_name = self._match_known_ble(tr.x, tr.y)
-                used_tracks.add(best_tid)
-                matched_det_indices.add(idx)
-
-        # Pass 2: Corridor handover (< 4.4 m) for any still-unmatched detection & track (e.g. N2 <-> N3!)
-        for idx, (px, py, kind, conf, rpm) in enumerate(detections):
-            if idx in matched_det_indices:
-                continue
-            best_tid = None
-            best_d = 4.4 if kind != "PET" else 2.6
-            for tid, tr in self.tracks.items():
-                if tid in used_tracks:
-                    continue
-                if (tr.kind == "PET") != (kind == "PET"):
-                    continue
-                d = math.hypot(px - tr.x, py - tr.y)
-                if d < best_d:
-                    best_d = d
-                    best_tid = tid
-
-            if best_tid is not None:
-                tr = self.tracks[best_tid]
-                tr.kind = kind
-                tr.update(px, py, now, rw, rh, still_req_hits=still_req_hits)
-                tr.confidence = round(conf, 2)
-                tr.zone = self._lookup_zone(tr.x, tr.y)
-                tr.breath_rpm = rpm if rpm > 0 else tr.breath_rpm
-                tr.ble_name = self._match_known_ble(tr.x, tr.y)
-                used_tracks.add(best_tid)
-            else:
-                tid = self._next_track_id
-                self._next_track_id += 1
-                tr = TrackedTarget(
-                    track_id=tid,
-                    x=round(px, 2),
-                    y=round(py, 2),
-                    kind=kind,
-                    confidence=round(conf, 2),
-                    zone=self._lookup_zone(px, py),
-                    breath_rpm=rpm,
-                    ble_name=self._match_known_ble(px, py),
-                    hits=1,
-                    confirmed=False,
-                    last_seen=now,
-                    last_pred_ts=now,
-                )
-                tr.trail.append({"x": tr.x, "y": tr.y})
-                self.tracks[tid] = tr
                 used_tracks.add(tid)
+                matched_det_indices.add(i)
 
-        # Smart track expiry: if excess stale tracks outnumber current detections, drop them fast (0.45s)
-        # so an old track at N2 never ghosts alongside the new track at N3!
+        # Spawn new tracks for unmatched detections
+        for i, (px, py, kind, conf, rpm) in enumerate(detections):
+            if i in matched_det_indices:
+                continue
+            tid = self._next_track_id
+            self._next_track_id += 1
+            tr = TrackedTarget(
+                track_id=tid,
+                x=round(px, 2),
+                y=round(py, 2),
+                kind=kind,
+                confidence=round(conf, 2),
+                zone=self._lookup_zone(px, py),
+                breath_rpm=rpm if kind == "PERSON_STILL" else 0.0,
+                ble_name=self._match_known_ble(px, py),
+                hits=1,
+                confirmed=False,
+                last_seen=now,
+                last_pred_ts=now,
+            )
+            tr.trail.append({"x": tr.x, "y": tr.y})
+            self.tracks[tid] = tr
+            used_tracks.add(tid)
+
+        # 7) Active BLE -> 4x4 Kalman Measurement Fusion (low-weight position stabilization)
+        known_cfg = self.store.get("known_ble", {})
+        for mac, dev in self.ble_devices.items():
+            if mac not in known_cfg or dev.est_x is None or dev.est_y is None:
+                continue
+            kb = known_cfg[mac]
+            ble_name = kb.get("name", "")
+            ble_is_pet = False
+            best_tr = None
+            best_d = 2.6
+            for tr in self.tracks.values():
+                if not tr.confirmed or (tr.kind == "PET") != ble_is_pet:
+                    continue
+                if _count_walls_crossed(tr.x, tr.y, dev.est_x, dev.est_y, walls) > 0:
+                    continue
+                d = math.hypot(tr.x - dev.est_x, tr.y - dev.est_y)
+                if d < best_d:
+                    best_d = d
+                    best_tr = tr
+            if best_tr is not None:
+                best_tr.update(
+                    dev.est_x, dev.est_y, now, rw, rh,
+                    r_meas=2.25, is_aux_ble=True, walls=walls,
+                )
+                if ble_name:
+                    best_tr.ble_name = ble_name
+
+        # Smart track expiry
         excess_tracks = len(self.tracks) > len(detections)
         for tid in list(self.tracks.keys()):
             tr = self.tracks[tid]
@@ -1221,7 +1760,6 @@ class CsiMeshEngine:
                 del self.tracks[tid]
 
         # 8) Accumulate confirmed targets into 24-hour Traffic Heatmap
-        # Gentle 24h exponential decay (at 10 Hz, 0.999992^864000 ~= 0.5 per ~24h)
         self.traffic_map *= 0.99999
         confirmed_tracks = [t for t in self.tracks.values() if t.confirmed]
         if not self.rf_interference:
@@ -1232,7 +1770,6 @@ class CsiMeshEngine:
             self._last_traffic_save = now
             save_traffic_grid({"ts": round(now, 1), "grid": np.round(self.traffic_map, 3).tolist()})
 
-        # Persist auto-calibrated baselines if dirty, and periodically refresh EMPTY links so restarts stay accurate
         if self._baseline_dirty and self.cal_state != "capturing":
             self._persist_baselines()
             self._baseline_dirty = False
@@ -1244,6 +1781,10 @@ class CsiMeshEngine:
                 if l.empty_baseline is not None and l.classification == "EMPTY" and (now - l.last_ts) < 5.0:
                     self._saved_baselines[k] = {
                         "empty": [round(float(v), 3) for v in l.empty_baseline],
+                        "weights": [round(float(v), 5) for v in l.sub_weights],
+                        "empty_rssi": round(float(l.empty_rssi), 2) if l.empty_rssi is not None else None,
+                        "rssi_nf": round(float(l.rssi_nf), 2),
+                        "empty_ratio_std": round(float(l.empty_ratio_std), 3),
                         "nf_static": round(float(l.noise_floor_static), 3),
                         "nf_dyn": round(float(l.noise_floor_dyn), 3),
                         "ts": round(now, 1),
@@ -1274,14 +1815,17 @@ class CsiMeshEngine:
 
         self.global_motion = max(l.delta_smooth for l in active_links)
         self.motion_history.append(round(self.global_motion, 3))
-        rpms = [l.breath_rpm for l in active_links if l.breath_rpm > 6.0]
-        self.global_breath_rpm = round(float(np.median(rpms)), 1) if rpms else 0.0
 
         if self.rf_interference:
             self.global_class = "RF_INTERFERENCE"
             self.global_label = "2.4 GHz RF INTERFERENCE (Microwave / broadband noise) — Tracking paused"
+            self.global_breath_rpm = 0.0
             self.unknown_presence = False
             return
+
+        # Only report global_breath_rpm from validated PERSON_STILL links!
+        still_rpms = [l.breath_rpm for l in active_links if l.classification == "PERSON_STILL" and l.breath_rpm > 6.0]
+        self.global_breath_rpm = round(float(np.median(still_rpms)), 1) if still_rpms else 0.0
 
         n_mov = sum(1 for t in confirmed_tracks if t.kind == "PERSON_MOVING")
         n_still = sum(1 for t in confirmed_tracks if t.kind == "PERSON_STILL")
@@ -1356,7 +1900,6 @@ class CsiMeshEngine:
 
         dists: Dict[Tuple[int, int], float] = {}
         for pair, vals in pair_rssis.items():
-            # Use stronger direction (less asymmetric TX attenuation)
             best_rssi = float(np.max(vals))
             d = 10.0 ** ((-38.0 - best_rssi) / (10.0 * 2.7))
             dists[pair] = float(max(0.8, min(max_d, d)))
@@ -1483,23 +2026,20 @@ class CsiMeshEngine:
         if not self.sim_enabled:
             return
         now = time.time()
-        self._sim_phase += 0.05
+        self._sim_phase += 0.10
         rw = float(self.store["room"]["width_m"])
         rh = float(self.store["room"]["height_m"])
 
         entities = []
         if self._sim_mode == "multi":
             entities = [
-                ("PERSON_MOVING", rw * 0.28 + math.cos(self._sim_phase * 0.5) * 1.1, rh * 0.45 + math.sin(self._sim_phase * 0.5) * 1.0),
+                ("PERSON_MOVING", rw * 0.28 + math.cos(self._sim_phase * 0.35) * 1.1, rh * 0.45 + math.sin(self._sim_phase * 0.35) * 1.0),
                 ("PERSON_STILL", rw * 0.72, rh * 0.28),
-                ("PET", rw * 0.55 + math.sin(self._sim_phase * 1.1) * 1.2, rh * 0.68),
             ]
         elif self._sim_mode == "walking":
-            entities = [("PERSON_MOVING", rw * 0.5 + math.cos(self._sim_phase * 0.35) * (rw * 0.25), rh * 0.5 + math.sin(self._sim_phase * 0.5) * (rh * 0.25))]
+            entities = [("PERSON_MOVING", rw * 0.5 + math.cos(self._sim_phase * 0.25) * (rw * 0.25), rh * 0.5 + math.sin(self._sim_phase * 0.35) * (rh * 0.25))]
         elif self._sim_mode == "breathing":
             entities = [("PERSON_STILL", rw * 0.35, rh * 0.55)]
-        elif self._sim_mode == "pet":
-            entities = [("PET", rw * 0.6 + math.cos(self._sim_phase * 0.9) * 1.5, rh * 0.55)]
 
         nodes_cfg = self.store["nodes"]
         pairs = [(0, 1), (0, 2), (0, 3), (1, 2), (2, 1), (2, 3), (3, 2), (1, 3), (3, 1)]
@@ -1509,6 +2049,8 @@ class CsiMeshEngine:
                 self._update_node_seen(nid, chip, 6, now, simulated=True)
 
         base_curve = 24.0 + 4.0 * np.sin(np.linspace(0, 3.14, NUM_SUBCARRIERS))
+        sub_phase_sign = np.cos(np.linspace(0, 2.5 * np.pi, NUM_SUBCARRIERS))
+        sim_t = self._sim_phase
         for tx, rx in pairs:
             key = f"{tx}->{rx}"
             existing = self.links.get(key)
@@ -1519,21 +2061,25 @@ class CsiMeshEngine:
                 continue
             llen = max(0.5, math.hypot(p2["x"] - p1["x"], p2["y"] - p1["y"]))
             wave = np.random.normal(0, 0.10, NUM_SUBCARRIERS)
-            for kind, ex, ey in entities:
-                d1 = math.hypot(ex - p1["x"], ey - p1["y"])
-                d2 = math.hypot(ex - p2["x"], ey - p2["y"])
-                prox = math.exp(-max(0.0, d1 + d2 - llen) / 0.85)
-                if kind == "PERSON_MOVING":
-                    wave += prox * (3.5 + 3.2 * math.sin(self._sim_phase * 2.0 + tx))
-                elif kind == "PERSON_STILL":
-                    wave += prox * (2.6 + 0.9 * math.sin(self._sim_phase * 0.55))
-                elif kind == "PET":
-                    wave += prox * (1.2 + 1.6 * math.sin(self._sim_phase * 6.8))
+            # First 30 ticks (3.0s) calibrate clean empty baseline before spawning demo targets
+            if sim_t > 3.0:
+                for kind, ex, ey in entities:
+                    d1 = math.hypot(ex - p1["x"], ey - p1["y"])
+                    d2 = math.hypot(ex - p2["x"], ey - p2["y"])
+                    prox = math.exp(-max(0.0, d1 + d2 - llen) / 0.85)
+                    if kind == "PERSON_MOVING":
+                        wave += prox * sub_phase_sign * (3.5 + 3.2 * math.sin(2.0 * math.pi * 1.3 * sim_t + tx))
+                    elif kind == "PERSON_STILL":
+                        # Realistic 16.8 RPM (0.28 Hz) chest modulation across subcarriers with Fresnel phase signs
+                        wave += prox * sub_phase_sign * (2.6 + 0.9 * math.sin(2.0 * math.pi * 0.28 * sim_t))
+                    elif kind == "PET":
+                        wave += prox * sub_phase_sign * (1.2 + 1.6 * math.sin(2.0 * math.pi * 3.8 * sim_t))
             subs = np.clip(base_curve + wave, 1.0, 255.0).astype(np.float32)
             self._process_csi_sample(
                 tx_node=tx, rx_node=rx, rssi=-42.0 - 10.0 * math.log10(llen),
-                noise=-95.0, seq=int(now * 20) & 0xFFFF, amp_mean=float(np.mean(subs)),
-                amp_std=float(np.std(subs)), phase_jitter=0.45, channel=6, subs=subs, now=now,
+                noise=-95.0, seq=int(sim_t * 20) & 0xFFFF, amp_mean=float(np.mean(subs)),
+                amp_std=float(np.std(subs)), phase_jitter=0.22, channel=6, subs=subs,
+                now=now, cap_ts=self.started_at + sim_t, ratio_std=0.05, v2_metrics=True,
             )
 
     # ========================================================================
@@ -1581,6 +2127,11 @@ class CsiMeshEngine:
                 "dynamic_delta": round(l.dynamic_smooth, 2),
                 "multipath": round(l.multipath_spread, 2),
                 "phase_jitter": round(l.phase_jitter, 2),
+                "ratio_std": round(l.ratio_std, 2),
+                "sub_corr": round(l.sub_corr, 2),
+                "breath_snr": round(l.breath_snr, 2),
+                "breath_acorr": round(l.breath_acorr, 2),
+                "v2": l.v2_metrics,
                 "fs_hz": round(l.fs_hz, 1),
                 "class": l.classification,
                 "breath_rpm": round(l.breath_rpm, 1),

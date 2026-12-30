@@ -8,7 +8,7 @@ An experimental **device-free indoor radar** that uses the **2.4 GHz Wi-Fi radio
 Every time a person walks through a room—or even sits still and breathes—their body reflects, scatters, and attenuates the surrounding 2.4 GHz radio waves. By capturing **Wi-Fi Channel State Information (CSI)** across a synchronized **9-link RF mesh** (`25 Hz` TDMA) alongside **BLE** RSSI sightings, this project feeds a real-time **Dockerized RF Tomography & Signal Processing Server** (FastAPI + NumPy) that:
 - Measures how **32 OFDM subcarriers** (amplitude, multipath spread, and phase jitter) are perturbed along each radio path between the router and the three ESP32 nodes.
 - Reconstructs a live **2D thermal motion & presence heatmap** using Fresnel-zone **Radio Tomographic Imaging (RTI)** and iterative **CLEAN** edge deconvolution.
-- Tracks moving targets in 2D space with a **Constant-Velocity Kalman Filter**, while distinguishing walking motion, calm seated breathing (RPM), pet crossings, and 2.4 GHz interference via **FFT + a trainable `RandomForest` classifier**.
+- Tracks moving targets in 2D space with a **Constant-Velocity Kalman Filter**, while distinguishing walking motion, calm seated breathing (RPM), and 2.4 GHz interference via **FFT + a trainable `RandomForest` classifier**.
 
 ---
 
@@ -117,8 +117,8 @@ stateDiagram-v2
 ## Server & Signal Processing Capabilities (`server/app/`)
 
 - **9-Link / 6-Edge 2D Radio Tomographic Imaging (RTI):** Cached Fresnel weight matrices, SNR-weighted edge fusion, **iterative CLEAN edge-deconvolution** (eliminates opposite-endpoint double counting), and a **2D Constant-Velocity Kalman Filter** with corridor handover and birth hysteresis.
-- **Spectral FFT + Trainable `RandomForest` Classifier (`ml_classifier.py`):** Record 15-second labeled scenes directly from the dashboard (`Empty room`, `1 Person still`, `Person walking`, `Multiple people`, `Pet (cat / dog)`, `Microwave`) using 42 RF/spectral features.
-- **Seated-Aware Presence, Pet Detection & Auto-Healer:** Separates calm seated people (with breathing rate in RPM) from walking motion, detects low-mass bidirectional pet crossings, and gradually absorbs static environment shifts (moved chairs, opened doors).
+- **Spectral FFT + Trainable `RandomForest` Classifier (`ml_classifier.py`):** Record 15-second labeled scenes directly from the dashboard (`Empty room`, `1 Person still`, `Person walking`, `Multiple people`, `Microwave`) using 42 RF/spectral features.
+- **Seated-Aware Presence & Auto-Healer:** Separates calm seated people (with breathing rate in RPM) from walking motion and gradually absorbs static environment shifts (moved chairs, opened doors).
 - **2.4 GHz Interference (Microwave) Guard:** Detects sustained broadband phase-jitter spikes across the mesh and pauses tracking to prevent phantom targets.
 - **Multi-Node BLE 2D Trilateration:** Clusters rotating Apple Continuity MACs and tags known BLE beacons on the 2D floorplan.
 - **24-Hour Traffic Heatmap & Portable RF Wall Scanner:** Visualizes daily indoor activity patterns (`traffic_24h.json`) and lets you walk with Node 3 (ESP32-C3) to map excess wall path-loss (dB).

@@ -64,7 +64,6 @@ def publish_ha_discovery(client) -> None:
     sensors = [
         ("people_moving", "CSI People Moving", "{{ value_json.people_moving }}", "people", "mdi:walk"),
         ("people_still", "CSI People Still", "{{ value_json.people_still }}", "people", "mdi:seat"),
-        ("pets", "CSI Pets Detected", "{{ value_json.pets }}", "pets", "mdi:paw"),
         ("breath_rpm", "CSI Breathing Rate", "{{ value_json.breath_rpm }}", "rpm", "mdi:lungs"),
         ("ml_scene", "CSI ML Scene", "{{ value_json.ml_scene }}", None, "mdi:brain"),
         ("ble_known", "CSI Known BLE Nearby", "{{ value_json.ble_known }}", None, "mdi:bluetooth"),

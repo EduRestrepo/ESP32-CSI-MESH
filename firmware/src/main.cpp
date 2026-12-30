@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include <esp_now.h>
+#include <esp_system.h>
 #include <ESPmDNS.h>
 #include <ArduinoOTA.h>
 #include <WebServer.h>
@@ -38,7 +39,23 @@ static LinkCsiSample latestCsi[4];
 static bool          csiDirty[4] = {false, false, false, false};
 static uint16_t      csiSeqCounter[4] = {0, 0, 0, 0};
 static int64_t       csiLastUs[4] = {0, 0, 0, 0};
+static int64_t       csiCaptureUs[4] = {0, 0, 0, 0};
 static volatile uint32_t totalCsiRx = 0;
+
+// Homogeneous PHY mode lock for Router (txNode == 0) so beacons/HT20/HT40/MIMO never mix in baseline
+static int8_t   routerLockedPhy = -1;
+static int64_t  routerLastLockedUs = 0;
+static int64_t  routerWarmupStartUs = 0;
+static uint16_t routerModeHits[8] = {0};
+static volatile uint32_t dbgRouterMatch = 0;
+static volatile uint32_t dbgRouterDropStbc = 0;
+static volatile uint32_t dbgRouterDropSig2 = 0;
+static volatile uint32_t dbgRouterDropPhy = 0;
+static volatile uint32_t dbgRouterAccepted = 0;
+static volatile uint8_t  dbgRouterLastSig = 0;
+static volatile uint8_t  dbgRouterLastCwb = 0;
+static volatile uint8_t  dbgRouterLastStbc = 0;
+static volatile uint16_t dbgRouterLastLen = 0;
 
 static uint8_t myMac[6] = {0};
 static uint8_t currentChannel = DEFAULT_WIFI_CHANNEL;
@@ -52,6 +69,7 @@ static uint32_t    totalBleSeen = 0;
 static bool        bleScanning = false;
 static uint32_t    bleScanStartMs = 0;
 static uint32_t    lastBleScanMs = 0;
+static uint32_t    bleNextIntervalMs = BLE_SCAN_INTERVAL_MIN_MS;
 
 static WebServer webServer(80);
 
@@ -208,57 +226,189 @@ static void IRAM_ATTR promiscuousNoopCb(void* buf, wifi_promiscuous_pkt_type_t t
 static void wifiCsiCallback(void* ctx, wifi_csi_info_t* info) {
     (void)ctx;
     if (!info || !info->buf || info->len < 64) return;
+    if (info->rx_ctrl.rx_state != 0) return;
 
     int txNode = findPeerNodeByMac(info->mac);
     if (txNode < 0 || txNode == NODE_ID) return;
 
-    // Rate-limit CSI math BEFORE heavy sqrtf/atan2f:
-    // Router (txNode==0) capped at 25 Hz (40ms) so high-rate home Wi-Fi traffic never starves RX task!
     int64_t nowUs = esp_timer_get_time();
+
+    // 1) Homogeneous PHY filtering (prevents mixing non-HT/HT20/HT40/STBC/STA-UDP in the same baseline)
+    uint8_t sigMode = (uint8_t)info->rx_ctrl.sig_mode;
+    uint8_t cwb     = (uint8_t)info->rx_ctrl.cwb;
+    uint8_t stbc    = (uint8_t)info->rx_ctrl.stbc;
+    if (txNode == 0) {
+        dbgRouterMatch++;
+        dbgRouterLastSig = sigMode;
+        dbgRouterLastCwb = cwb;
+        dbgRouterLastStbc = stbc;
+        dbgRouterLastLen = (uint16_t)info->len;
+    }
+    if (sigMode >= 2) { if (txNode == 0) dbgRouterDropSig2++; return; }
+
+    if (txNode >= 1) {
+        // ESP-NOW mesh peers always transmit fixed 6 Mbps Legacy OFDM (sig_mode=0, cwb=0, stbc=0).
+        // Reject HT/STBC packets (e.g. Master STA/AP UDP traffic) so 1->2 and 1->3 stay 100% pure!
+        if (stbc != 0 || sigMode != 0 || cwb != 0) return;
+    } else {
+        // Router (txNode == 0): lock onto a single consistent (sig_mode, stbc, cwb) PHY format.
+        // Keys (3-bit): bit0=sig_mode, bit1=stbc, bit2=cwb (e.g. 0=non-HT20, 1=HT20, 3=HT20-STBC, 5=HT40).
+        uint8_t phyKey = (sigMode & 0x01U) | ((stbc & 0x01U) << 1) | ((cwb & 0x01U) << 2);
+        if (routerLockedPhy >= 0 && (nowUs - routerLastLockedUs) > 3500000LL) {
+            routerLockedPhy = -1;
+            routerWarmupStartUs = 0;
+            memset(routerModeHits, 0, sizeof(routerModeHits));
+        }
+        if (routerLockedPhy < 0) {
+            if (routerWarmupStartUs == 0) routerWarmupStartUs = nowUs;
+            if (routerModeHits[phyKey] < 65000U) routerModeHits[phyKey]++;
+            uint32_t totHits = 0;
+            for (int k = 0; k < 8; ++k) totHits += routerModeHits[k];
+            if ((nowUs - routerWarmupStartUs) >= 1500000LL || totHits >= 24U) {
+                if (routerModeHits[0] >= 8U)      routerLockedPhy = 0; // Prefer non-HT 20MHz
+                else if (routerModeHits[1] >= 8U) routerLockedPhy = 1; // Next best: HT20
+                else if (routerModeHits[3] >= 8U) routerLockedPhy = 3; // Next best: HT20-STBC
+                else {
+                    int8_t best = 0;
+                    uint16_t bestCnt = routerModeHits[0];
+                    for (int k = 1; k < 8; ++k) {
+                        if (routerModeHits[k] > bestCnt) { best = (int8_t)k; bestCnt = routerModeHits[k]; }
+                    }
+                    routerLockedPhy = best;
+                }
+                routerLastLockedUs = nowUs;
+            } else {
+                // During warmup, only admit 20 MHz frames if any have been seen
+                if (cwb != 0 && (routerModeHits[0] + routerModeHits[1] + routerModeHits[2] + routerModeHits[3]) > 0) return;
+            }
+        } else {
+            if ((int8_t)phyKey != routerLockedPhy) { dbgRouterDropPhy++; return; }
+            routerLastLockedUs = nowUs;
+        }
+    }
+
+    // 2) Rate-limit CSI math BEFORE heavy sqrtf/atan2f:
+    // Router (txNode==0) capped at 25 Hz (40ms) so high-rate home Wi-Fi traffic never starves RX task!
     int64_t minGapUs = (txNode == 0) ? 40000 : 22000;
     if (nowUs - csiLastUs[txNode] < minGapUs) return;
     csiLastUs[txNode] = nowUs;
+    if (txNode == 0) dbgRouterAccepted++;
 
     int totalPairs = info->len / 2;
     if (totalPairs < 32) return;
 
-    int startIdx = (totalPairs >= 64) ? 6 : 2;
-    int endIdx   = (totalPairs >= 64) ? 58 : (totalPairs - 2);
-    int span     = endIdx - startIdx;
-    if (span < 16) return;
+    // 3) Exact active subcarrier extraction in ascending physical frequency order [-26..+26]
+    // Handles BOTH unshifted FFT order (Satellites HT20: 1..26=+1..+26, 27..37=NULL, 38..63=-26..-1)
+    // AND centered order (Master HT40: 6..31=-26..-1, 32=DC NULL, 33..58=+1..+26), zero nulls, zero duplicates!
+    uint8_t validIdx[56];
+    int8_t  validFreq[56];
+    int nValid = 0;
+    bool isCentered = false;
 
+    if (totalPairs >= 64) {
+        int eMid = 0;
+        for (int p = 27; p <= 37; ++p) {
+            if (p == 32) continue;
+            eMid += abs((int)info->buf[p * 2]) + abs((int)info->buf[p * 2 + 1]);
+        }
+        int eEdge = 0;
+        for (int p = 2; p <= 5; ++p) {
+            eEdge += abs((int)info->buf[p * 2]) + abs((int)info->buf[p * 2 + 1]);
+        }
+        for (int p = 59; p <= 63; ++p) {
+            eEdge += abs((int)info->buf[p * 2]) + abs((int)info->buf[p * 2 + 1]);
+        }
+        isCentered = (eMid > eEdge * 2) || (eMid > 0 && eEdge == 0);
+
+        if (!isCentered) {
+            // Unshifted FFT order [0..31, -32..-1]: negative freqs first (-26..-1), then positive (+1..+26)
+            for (int p = 38; p <= 63; ++p) {
+                validIdx[nValid] = (uint8_t)p;
+                validFreq[nValid] = (int8_t)(p - 64);
+                nValid++;
+            }
+            int posStart = info->first_word_invalid ? 2 : 1;
+            for (int p = posStart; p <= 26; ++p) {
+                validIdx[nValid] = (uint8_t)p;
+                validFreq[nValid] = (int8_t)p;
+                nValid++;
+            }
+        } else {
+            // Centered order [-32..+31]: skip guard bands 0..5, 59..63 and DC 32
+            for (int p = 6; p <= 31; ++p) {
+                validIdx[nValid] = (uint8_t)p;
+                validFreq[nValid] = (int8_t)(p - 32);
+                nValid++;
+            }
+            for (int p = 33; p <= 58; ++p) {
+                validIdx[nValid] = (uint8_t)p;
+                validFreq[nValid] = (int8_t)(p - 32);
+                nValid++;
+            }
+        }
+    } else {
+        int startIdx = info->first_word_invalid ? 2 : 1;
+        int endIdx = totalPairs - 1;
+        for (int p = startIdx; p < endIdx && nValid < 56; ++p) {
+            validIdx[nValid] = (uint8_t)p;
+            validFreq[nValid] = (int8_t)(p - (totalPairs / 2));
+            nValid++;
+        }
+    }
+    if (nValid < NUM_SUBCARRIERS) return;
+
+    // 4) Uniformly select 32 strictly distinct, frequency-ordered active subcarriers
     uint8_t subAmps[NUM_SUBCARRIERS];
+    float   subAmpF[NUM_SUBCARRIERS];
+    float   subPh[NUM_SUBCARRIERS];
+    float   subFreq[NUM_SUBCARRIERS];
+    bool    subValid[NUM_SUBCARRIERS];
+
     float sumAmp = 0.0f;
     float sumAmpSq = 0.0f;
-    float sumDPhase = 0.0f;
-    float sumDPhaseSq = 0.0f;
-    float prevPhase = 0.0f;
-    int phaseCount = 0;
+    float prevRawPh = 0.0f;
+    float unwrapOff = 0.0f;
+    int   nPh = 0;
+
+    int   refK = -1;
+    float refAmp = 0.0f;
 
     for (int k = 0; k < NUM_SUBCARRIERS; ++k) {
-        int pairIdx = startIdx + (k * span) / NUM_SUBCARRIERS;
-        if (totalPairs == 64 && pairIdx == 32) pairIdx = 33;
+        int pos = (k * nValid) / NUM_SUBCARRIERS;
+        int pairIdx = (int)validIdx[pos];
+        float fk = (float)validFreq[pos];
 
         int8_t im = info->buf[pairIdx * 2];
         int8_t re = info->buf[pairIdx * 2 + 1];
         float amp = sqrtf((float)(im * im + re * re));
         float clamped = (amp > 255.0f) ? 255.0f : amp;
         subAmps[k] = (uint8_t)(clamped + 0.5f);
+        subAmpF[k] = amp;
+        subFreq[k] = fk;
 
         sumAmp += amp;
         sumAmpSq += amp * amp;
 
         if (amp > 2.0f) {
-            float ph = atan2f((float)im, (float)re);
-            if (phaseCount > 0) {
-                float dph = ph - prevPhase;
-                while (dph > 3.1415926f)  dph -= 6.2831853f;
-                while (dph < -3.1415926f) dph += 6.2831853f;
-                sumDPhase += dph;
-                sumDPhaseSq += dph * dph;
+            float rawPh = atan2f((float)im, (float)re);
+            if (nPh > 0) {
+                float d = rawPh - prevRawPh;
+                while (d > 3.1415926f)  { d -= 6.2831853f; unwrapOff -= 6.2831853f; }
+                while (d < -3.1415926f) { d += 6.2831853f; unwrapOff += 6.2831853f; }
             }
-            prevPhase = ph;
-            phaseCount++;
+            prevRawPh = rawPh;
+            subPh[k] = rawPh + unwrapOff;
+            subValid[k] = true;
+            nPh++;
+
+            // Pick strongest central subcarrier as reference for Single-Antenna CSI Subcarrier Ratio
+            if (k >= 10 && k <= 21 && amp > refAmp) {
+                refAmp = amp;
+                refK = k;
+            }
+        } else {
+            subPh[k] = 0.0f;
+            subValid[k] = false;
         }
     }
 
@@ -266,13 +416,58 @@ static void wifiCsiCallback(void* ctx, wifi_csi_info_t* info) {
     float varAmp = (sumAmpSq / NUM_SUBCARRIERS) - (meanAmp * meanAmp);
     float stdAmp = (varAmp > 0.0f) ? sqrtf(varAmp) : 0.0f;
 
-    float stdDPhase = 0.0f;
-    if (phaseCount > 2) {
-        int nDiff = phaseCount - 1;
-        float meanDp = sumDPhase / nDiff;
-        float varDp = (sumDPhaseSq / nDiff) - (meanDp * meanDp);
-        stdDPhase = (varDp > 0.0f) ? sqrtf(varDp) : 0.0f;
+    // 5) Linear Phase Sanitization (OLS over actual physical subcarrier index -> removes STO & CFO/PDD)
+    //    + Single-Antenna CSI Subcarrier Ratio quadrature dispersion (AGC- & CFO-invariant Fresnel metric)
+    float sanitizedPhaseRms = 0.0f;
+    float ratioQuadDisp = 0.0f;
+    if (nPh >= 6) {
+        float sumF = 0.0f, sumP = 0.0f;
+        for (int k = 0; k < NUM_SUBCARRIERS; ++k) {
+            if (!subValid[k]) continue;
+            sumF += subFreq[k];
+            sumP += subPh[k];
+        }
+        float meanF = sumF / (float)nPh;
+        float meanP = sumP / (float)nPh;
+
+        float num = 0.0f, den = 0.0f;
+        for (int k = 0; k < NUM_SUBCARRIERS; ++k) {
+            if (!subValid[k]) continue;
+            float df = subFreq[k] - meanF;
+            num += df * (subPh[k] - meanP);
+            den += df * df;
+        }
+        float slopeA = (den > 1e-4f) ? (num / den) : 0.0f;
+        float interB = meanP - slopeA * meanF;
+
+        float refRes = (refK >= 0 && subValid[refK]) ? (subPh[refK] - (slopeA * subFreq[refK] + interB)) : 0.0f;
+        float sumResSq = 0.0f;
+        float sumQuadSq = 0.0f;
+        int nQuad = 0;
+
+        for (int k = 0; k < NUM_SUBCARRIERS; ++k) {
+            if (!subValid[k]) continue;
+            float res = subPh[k] - (slopeA * subFreq[k] + interB);
+            sumResSq += res * res;
+            if (refAmp > 2.0f && k != refK) {
+                float rAmp = subAmpF[k] / refAmp;
+                if (rAmp > 4.0f) rAmp = 4.0f;
+                float q = rAmp * sinf(res - refRes);
+                sumQuadSq += q * q;
+                nQuad++;
+            }
+        }
+        sanitizedPhaseRms = sqrtf(sumResSq / (float)nPh);
+        if (nQuad > 0) {
+            ratioQuadDisp = sqrtf(sumQuadSq / (float)nQuad);
+        }
     }
+
+    uint8_t ratioByte = (uint8_t)constrain((int)(ratioQuadDisp * 100.0f + 0.5f), 0, 255);
+    uint8_t flags = CSI_FLAG_VALID | CSI_FLAG_V2_METRICS;
+    if (cwb) flags |= CSI_FLAG_HT40_CWB;
+    if (sigMode >= 1) flags |= CSI_FLAG_SIG_HT;
+    if (isCentered) flags |= CSI_FLAG_LAYOUT_CENTERED;
 
     portENTER_CRITICAL_ISR(&csiMux);
     LinkCsiSample& dst = latestCsi[txNode];
@@ -283,11 +478,12 @@ static void wifiCsiCallback(void* ctx, wifi_csi_info_t* info) {
     dst.seq = ++csiSeqCounter[txNode];
     dst.amp_mean_x10 = (uint16_t)constrain((int)(meanAmp * 10.0f), 0, 65535);
     dst.amp_std_x10 = (uint16_t)constrain((int)(stdAmp * 10.0f), 0, 65535);
-    dst.phase_jitter_x100 = (uint16_t)constrain((int)(stdDPhase * 100.0f), 0, 65535);
+    dst.phase_jitter_x100 = (uint16_t)constrain((int)(sanitizedPhaseRms * 100.0f), 0, 65535);
     dst.channel = info->rx_ctrl.channel;
-    dst.flags = 0x01 | (info->rx_ctrl.cwb ? 0x02 : 0x00);
-    dst.reserved = 0;
+    dst.flags = flags;
+    dst.reserved = (uint16_t)((uint16_t)ratioByte << 8); // low byte filled with capture age_ms/2 at send time
     memcpy(dst.subcarriers, subAmps, NUM_SUBCARRIERS);
+    csiCaptureUs[txNode] = nowUs;
     csiDirty[txNode] = true;
     totalCsiRx++;
     portEXIT_CRITICAL_ISR(&csiMux);
@@ -303,7 +499,7 @@ static void enableWifiCsi() {
     wifi_csi_config_t csiCfg = {};
     csiCfg.lltf_en = true;
     csiCfg.htltf_en = true;
-    csiCfg.stbc_htltf2_en = true;
+    csiCfg.stbc_htltf2_en = false;
     csiCfg.ltf_merge_en = true;
     csiCfg.channel_filter_en = true;
     csiCfg.manu_scale = false;
@@ -312,13 +508,18 @@ static void enableWifiCsi() {
     ESP_ERROR_CHECK(esp_wifi_set_csi_config(&csiCfg));
     ESP_ERROR_CHECK(esp_wifi_set_csi_rx_cb(&wifiCsiCallback, nullptr));
     ESP_ERROR_CHECK(esp_wifi_set_csi(true));
-    Serial.println("[CSI] Wi-Fi CSI enabled (promiscuous MGMT+DATA).");
+    Serial.println("[CSI] Wi-Fi CSI v2 enabled (homogeneous PHY, frequency-ordered L-LTF, sanitized phase).");
 }
 
 // ============================================================================
-// Non-blocking Passive BLE Scanner (NimBLE)
+// Non-blocking Passive BLE Scanner (NimBLE) with Randomized Interval Jitter
 // ============================================================================
 #if BLE_SCAN_ENABLED
+static uint32_t nextBleIntervalMs() {
+    uint32_t span = (uint32_t)(BLE_SCAN_INTERVAL_MAX_MS - BLE_SCAN_INTERVAL_MIN_MS);
+    return (uint32_t)BLE_SCAN_INTERVAL_MIN_MS + (span > 0 ? (esp_random() % (span + 1U)) : 0U);
+}
+
 static void initBleScanner() {
     NimBLEDevice::init("");
     NimBLEScan* scan = NimBLEDevice::getScan();
@@ -327,8 +528,9 @@ static void initBleScanner() {
     scan->setWindow(35);
     scan->setDuplicateFilter(true);
     scan->setMaxResults(16);
-    lastBleScanMs = millis() - (BLE_SCAN_INTERVAL_MS - (NODE_ID * 1200));
-    Serial.println("[BLE] NimBLE passive scanner ready.");
+    bleNextIntervalMs = nextBleIntervalMs();
+    lastBleScanMs = millis() - (bleNextIntervalMs - (NODE_ID * 1500U));
+    Serial.println("[BLE] NimBLE passive scanner ready (jittered interval).");
 }
 
 static void tickBleScanner() {
@@ -336,19 +538,21 @@ static void tickBleScanner() {
     NimBLEScan* scan = NimBLEDevice::getScan();
 
     if (!bleScanning) {
-        if ((int32_t)(now - lastBleScanMs) >= BLE_SCAN_INTERVAL_MS) {
+        if ((int32_t)(now - lastBleScanMs) >= (int32_t)bleNextIntervalMs) {
             scan->clearResults();
             if (scan->start(0, nullptr, false)) {
                 bleScanning = true;
                 bleScanStartMs = now;
             } else {
                 lastBleScanMs = now;
+                bleNextIntervalMs = nextBleIntervalMs();
             }
         }
     } else if (now - bleScanStartMs >= BLE_SCAN_DURATION_MS) {
         scan->stop();
         bleScanning = false;
         lastBleScanMs = now;
+        bleNextIntervalMs = nextBleIntervalMs();
 
         NimBLEScanResults results = scan->getResults();
         int cnt = results.getCount();
@@ -643,6 +847,18 @@ static void setupMasterWeb() {
         uint8_t primCh = 0; wifi_second_chan_t secCh = WIFI_SECOND_CHAN_NONE;
         esp_wifi_get_channel(&primCh, &secCh);
         json += "\"hw_ch\":" + String(primCh) + ",\"sec_ch\":" + String((int)secCh) + ",";
+        char rBssid[18] = {0};
+        snprintf(rBssid, sizeof(rBssid), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 peerMacs[0][0], peerMacs[0][1], peerMacs[0][2],
+                 peerMacs[0][3], peerMacs[0][4], peerMacs[0][5]);
+        json += "\"router_bssid\":\"" + String(rBssid) + "\",";
+        json += "\"router_locked_phy\":" + String((int)routerLockedPhy) + ",";
+        json += "\"router_match\":" + String(dbgRouterMatch) + ",";
+        json += "\"router_ok\":" + String(dbgRouterAccepted) + ",";
+        json += "\"router_drop_stbc\":" + String(dbgRouterDropStbc) + ",";
+        json += "\"router_drop_sig2\":" + String(dbgRouterDropSig2) + ",";
+        json += "\"router_drop_phy\":" + String(dbgRouterDropPhy) + ",";
+        json += "\"router_last_phy\":\"sig=" + String(dbgRouterLastSig) + " cwb=" + String(dbgRouterLastCwb) + " stbc=" + String(dbgRouterLastStbc) + " len=" + String(dbgRouterLastLen) + "\",";
         json += "\"free_heap_kb\":" + String(ESP.getFreeHeap() / 1024) + ",";
         json += "\"satellites\":[";
         for (int i = 2; i <= 3; ++i) {
@@ -784,19 +1000,25 @@ static void loopMaster() {
     }
 
     // 2) Forward local Master CSI links (0->1, 2->1, 3->1) over UDP
+    int64_t nowUsMaster = esp_timer_get_time();
     for (int tx = 0; tx < 4; ++tx) {
         if (tx == NODE_ID) continue;
         LinkCsiSample copy;
+        int64_t capUs = 0;
         bool hasNew = false;
         portENTER_CRITICAL(&csiMux);
         if (csiDirty[tx]) {
             copy = latestCsi[tx];
+            capUs = csiCaptureUs[tx];
             csiDirty[tx] = false;
             hasNew = true;
         }
         portEXIT_CRITICAL(&csiMux);
 
         if (hasNew) {
+            int64_t ageMs = (nowUsMaster > capUs) ? ((nowUsMaster - capUs) / 1000LL) : 0LL;
+            uint8_t ageX2 = (ageMs >= 510LL) ? 255U : (uint8_t)(ageMs >> 1);
+            copy.reserved = (uint16_t)((copy.reserved & 0xFF00U) | ageX2);
             sendUdpCsiSample(copy, CHIP_TYPE_CODE);
         }
     }
@@ -994,14 +1216,25 @@ static void loopSatellite() {
         rep.seq = ++satSeq;
 
         uint8_t linkIdx = 0;
+        int64_t nowUsSat = esp_timer_get_time();
         for (int tx = 0; tx <= 3 && linkIdx < MAX_LINKS_PKT; ++tx) {
             if (tx == NODE_ID) continue;
+            int64_t capUs = 0;
+            bool hasNew = false;
             portENTER_CRITICAL(&csiMux);
             if (csiDirty[tx]) {
-                rep.links[linkIdx++] = latestCsi[tx];
+                rep.links[linkIdx] = latestCsi[tx];
+                capUs = csiCaptureUs[tx];
                 csiDirty[tx] = false;
+                hasNew = true;
             }
             portEXIT_CRITICAL(&csiMux);
+            if (hasNew) {
+                int64_t ageMs = (nowUsSat > capUs) ? ((nowUsSat - capUs) / 1000LL) : 0LL;
+                uint8_t ageX2 = (ageMs >= 510LL) ? 255U : (uint8_t)(ageMs >> 1);
+                rep.links[linkIdx].reserved = (uint16_t)((rep.links[linkIdx].reserved & 0xFF00U) | ageX2);
+                linkIdx++;
+            }
         }
         rep.num_links = linkIdx;
 
