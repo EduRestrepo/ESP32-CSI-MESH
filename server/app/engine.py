@@ -1427,7 +1427,7 @@ class CsiMeshEngine:
             # Dynamic noise variance R_n for Tikhonov weighting (higher for weak RSSI / router / walls)
             best_rssi = max(l.rssi for l in group)
             snr_penalty = 1.0 + max(0.0, (-60.0 - best_rssi) / 14.0)
-            router_penalty = 1.25 if a_id == 0 else 1.0
+            router_penalty = 3.5 if a_id == 0 else 1.0  # Router HT20-STBC has ~4x higher noise than ESP-NOW mesh
             edge_rn_map[(a_id, b_id)] = self._edge_base_rn.get((a_id, b_id), 1.0) * snr_penalty * router_penalty
 
             edge_metrics_ml[(a_id, b_id)] = {
